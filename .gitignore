@@ -1,0 +1,17 @@
+# Rust / Sunify-Iced build & release outputs
+Sunify-Iced/target/
+Sunify-Iced/dist/
+
+# Legacy Tauri prototype (unused)
+Sunify-Tauri/
+
+# Android build artifacts
+Sunify/mobile-android/.gradle/
+Sunify/mobile-android/build/
+Sunify/mobile-android/app/build/
+
+# Temp / local data files
+Sunify/data/*.tmp
+*.tmp
+.DS_Store
+Thumbs.db

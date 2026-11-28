@@ -1,6 +1,18 @@
 // renderer.js
 if (new URLSearchParams(location.search).get('acrylic') === '1') document.documentElement.classList.add('acrylic');
 const PLACEHOLDER_COVER = "data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 64 64%27%3E%3Cdefs%3E%3ClinearGradient id=%27g%27 x1=%270%27 y1=%270%27 x2=%271%27 y2=%271%27%3E%3Cstop offset=%270%27 stop-color=%27%237c5cff%27/%3E%3Cstop offset=%271%27 stop-color=%27%23241126%27/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width=%2764%27 height=%2764%27 fill=%27url(%23g)%27/%3E%3Cpath d=%27M26 40V22l16-4v18%27 fill=%27none%27 stroke=%27%23fff%27 stroke-opacity=%27.7%27 stroke-width=%273%27 stroke-linecap=%27round%27/%3E%3Ccircle cx=%2723%27 cy=%2741%27 r=%274%27 fill=%27%23fff%27 fill-opacity=%27.7%27/%3E%3Ccircle cx=%2739%27 cy=%2737%27 r=%274%27 fill=%27%23fff%27 fill-opacity=%27.7%27/%3E%3C/svg%3E";
+const escapeHtml = (value) =>
+  String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+const safeImgUrl = (value) => {
+  const s = String(value || '').trim();
+  if (/^(https?:|data:image\/|blob:|file:)/i.test(s)) return s;
+  return '';
+};
 const { parseLRCWithWordTiming } = window.SunifyLyricsTiming;
 const API_BASE = `http://127.0.0.1:${new URLSearchParams(location.search).get('apiPort') || 3001}/api`;
 
@@ -472,11 +484,64 @@ function applyListenCountMigration() {
       writeAccountJson('sunify_listening_stats', trackAnalytics);
       renderDailyMixes();
       renderListeningStats();
+      if (currentAuthSession?.access_token) {
+        setTimeout(() => void syncToCloudSilently(), 1200);
+      }
     })
     .catch(() => {})
     .finally(() => { statsRecoveryInFlight = null; });
 }
 setTimeout(() => applyListenCountMigration(), 400);
+
+function mergeTrackAnalyticsMaps(localMap, cloudMap) {
+  const merged = {};
+  const ingest = (src) => {
+    if (!src || typeof src !== 'object') return;
+    for (const [k, v] of Object.entries(src)) {
+      if (k === '__dailyLog' && v && typeof v === 'object' && !Array.isArray(v)) {
+        const nextLog = { ...(merged.__dailyLog || {}) };
+        for (const [dk, sec] of Object.entries(v)) {
+          if (/^\d{4}-\d{2}-\d{2}$/.test(dk)) {
+            nextLog[dk] = Math.max(Number(nextLog[dk]) || 0, Number(sec) || 0);
+          }
+        }
+        merged.__dailyLog = nextLog;
+        continue;
+      }
+      if (k === '__meta' && v && typeof v === 'object') {
+        merged.__meta = {
+          dailyGoalMinutes: Math.max(10, Math.min(300, Number(v.dailyGoalMinutes || merged.__meta?.dailyGoalMinutes) || 30)),
+        };
+        continue;
+      }
+      if (k === '__playlistMeta' && v && typeof v === 'object' && !Array.isArray(v)) {
+        merged.__playlistMeta = { ...(merged.__playlistMeta || {}), ...v };
+        continue;
+      }
+      if (!v || typeof v !== 'object' || !v.title) continue;
+      const cur = merged[k] || {};
+      const curMs = Date.parse(cur.lastPlayed || '') || 0;
+      const vMs = Date.parse(v.lastPlayed || '') || 0;
+      const days = [...new Set([...(Array.isArray(cur.days) ? cur.days : []), ...(Array.isArray(v.days) ? v.days : [])])];
+      merged[k] = {
+        ...cur,
+        ...v,
+        id: v.id || cur.id || '',
+        title: (vMs >= curMs ? v.title : cur.title) || v.title || cur.title || '',
+        artist: (vMs >= curMs ? v.artist : cur.artist) || v.artist || cur.artist || '',
+        thumbnail: v.thumbnail || cur.thumbnail || '',
+        duration: Number(v.duration) || Number(cur.duration) || 0,
+        playCount: Math.max(Number(cur.playCount) || 0, Number(v.playCount) || 0),
+        totalSeconds: Math.max(Number(cur.totalSeconds) || 0, Number(v.totalSeconds) || 0),
+        lastPlayed: vMs >= curMs ? (v.lastPlayed || cur.lastPlayed || '') : (cur.lastPlayed || v.lastPlayed || ''),
+        days,
+      };
+    }
+  };
+  ingest(localMap);
+  ingest(cloudMap);
+  return merged;
+}
 
 function ensureTrackAnalyticsEntry(track) {
   const key = `${track.artist || ''} - ${track.title}`.trim().toLowerCase();
@@ -557,7 +622,9 @@ function trackSongCompletedEvent(track) {
 function renderListeningStats() {
   const grid = document.getElementById('listeningStatsGrid');
   if (!grid) return;
-  const rows = Object.values(trackAnalytics || {});
+  const rows = Object.entries(trackAnalytics || {})
+    .filter(([k, item]) => !k.startsWith('__') && item && typeof item === 'object' && item.title)
+    .map(([, item]) => item);
   const totalPlays = rows.reduce((sum, item) => sum + (Number(item.playCount) || 0), 0);
   const totalMinutes = Math.round(rows.reduce((sum, item) => sum + (Number(item.totalSeconds) || 0), 0) / 60);
   const artists = new Map();
@@ -578,10 +645,12 @@ function renderListeningStats() {
     card.querySelector('strong').textContent = value;
     return card;
   }));
+  window.SunifyDesktopAddons?.refreshHeatmap();
 }
 
 function updateTrackListeningDuration(track, addedSeconds) {
   if (!track || !track.title || addedSeconds <= 0) return;
+  window.SunifyCards?.recordDailySeconds(trackAnalytics, addedSeconds);
   const key = `${track.artist || ''} - ${track.title}`.trim().toLowerCase();
   if (trackAnalytics[key]) {
     const previousTotal = Number(trackAnalytics[key].totalSeconds) || 0;
@@ -601,54 +670,33 @@ function updateTrackListeningDuration(track, addedSeconds) {
 const audio = document.getElementById('audioPlayer');
 audio.crossOrigin = 'anonymous';
 
-const EQ_FREQUENCIES = [60, 250, 1000, 4000, 12000];
 const EQ_PRESETS = {
-  flat: [0, 0, 0, 0, 0],
-  bass: [6, 4, 0, -1, 1],
-  vocal: [-2, 0, 3, 4, 1],
-  treble: [-2, -1, 0, 3, 6],
+  flat: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+  bass: [6.5, 5.5, 4, 2, 0.5, 0, -0.5, 0, 1, 1.5],
+  vocal: [-2.5, -2, -1, 0.5, 3, 4.5, 4, 2.5, 1, 0],
+  acoustic: [2.5, 2, 1, 0, 1.5, 2, 2.5, 3, 2, 1.5],
+  night: [3, 2, 0.5, -1, -1.5, 0, 1, 1.5, -1, -2],
+  electronic: [5, 4, 1.5, 0, -1, 1.5, 1, 2.5, 4, 4.5],
+  treble: [-2, -1.5, -1, 0, 0.5, 1.5, 3, 4.5, 5.5, 6],
 };
 let audioContext = null;
-let audioMediaSource = null;
-let equalizerFilters = [];
-let equalizerGains = (() => {
-  try {
-    const saved = JSON.parse(localStorage.getItem('sunify_equalizer_gains') || 'null');
-    return Array.isArray(saved) && saved.length === 5
-      ? saved.map((gain) => Math.max(-12, Math.min(12, Number(gain) || 0)))
-      : [...EQ_PRESETS.flat];
-  } catch { return [...EQ_PRESETS.flat]; }
-})();
+let equalizerGains = window.SunifyAudioFX ? window.SunifyAudioFX.getState().eqBands : [...EQ_PRESETS.flat];
 
 function initializeAudioEqualizer() {
-  if (equalizerFilters.length) return;
-  const AudioContextClass = window.AudioContext || window.webkitAudioContext;
-  if (!AudioContextClass || !audio) throw new Error('Bu sistemde Web Audio ekolayzeri desteklenmiyor.');
-  audioContext = new AudioContextClass();
-  audioMediaSource = audioContext.createMediaElementSource(audio);
-  equalizerFilters = EQ_FREQUENCIES.map((frequency, index) => {
-    const filter = audioContext.createBiquadFilter();
-    filter.type = index === 0 ? 'lowshelf' : index === EQ_FREQUENCIES.length - 1 ? 'highshelf' : 'peaking';
-    filter.frequency.value = frequency;
-    filter.Q.value = 1;
-    filter.gain.value = equalizerGains[index];
-    return filter;
-  });
-  audioMediaSource.connect(equalizerFilters[0]);
-  equalizerFilters.slice(0, -1).forEach((filter, index) => filter.connect(equalizerFilters[index + 1]));
-  equalizerFilters[equalizerFilters.length - 1].connect(audioContext.destination);
-  const savedOutput = localStorage.getItem('sunify_audio_output_id') || 'default';
-  if (savedOutput !== 'default' && typeof audioContext.setSinkId === 'function') {
-    audioContext.setSinkId(savedOutput).catch(() => {});
+  if (!audio) throw new Error('Ses oynatıcı bulunamadı.');
+  if (window.SunifyAudioFX) {
+    const ok = window.SunifyAudioFX.init(audio);
+    if (!ok) throw new Error('Bu sistemde Web Audio ekolayzeri desteklenmiyor.');
+    audioContext = window.SunifyAudioFX.getAudioContext();
   }
 }
 
 async function applyEqualizerGains(gains) {
-  equalizerGains = gains.map((gain) => Math.max(-12, Math.min(12, Number(gain) || 0)));
-  localStorage.setItem('sunify_equalizer_gains', JSON.stringify(equalizerGains));
-  if (equalizerFilters.length) {
-    const now = audioContext.currentTime;
-    equalizerFilters.forEach((filter, index) => filter.gain.setTargetAtTime(equalizerGains[index], now, 0.035));
+  if (window.SunifyAudioFX) {
+    window.SunifyAudioFX.setEqBands(gains);
+    equalizerGains = window.SunifyAudioFX.getState().eqBands;
+  } else {
+    equalizerGains = gains.map((gain) => Math.max(-12, Math.min(12, Number(gain) || 0)));
   }
   const sliders = document.querySelectorAll('[data-eq-band]');
   sliders.forEach((slider) => {
@@ -657,9 +705,10 @@ async function applyEqualizerGains(gains) {
     const output = slider.parentElement.querySelector('output');
     if (output) output.value = `${value > 0 ? '+' : ''}${value.toFixed(1)} dB`;
   });
+  const activePresets = window.SunifyAudioFX?.EQ_PRESETS || EQ_PRESETS;
   document.querySelectorAll('[data-eq-preset]').forEach((button) => {
-    const preset = EQ_PRESETS[button.dataset.eqPreset];
-    button.classList.toggle('active', Boolean(preset && preset.every((value, index) => value === equalizerGains[index])));
+    const preset = activePresets[button.dataset.eqPreset];
+    button.classList.toggle('active', Boolean(preset && preset.every((value, index) => Math.abs((equalizerGains[index] || 0) - value) < 0.05)));
   });
 }
 
@@ -1587,19 +1636,59 @@ function renderLibraryItems() {
   filtered.forEach((item) => {
     const card = document.createElement('div');
     card.className = 'lib-card';
+    const customIndex = customPlaylists.findIndex((p) => p.id === item.id);
+    if (customIndex >= 0 && !query && activeLibraryFilter !== 'liked') {
+      card.draggable = true;
+      card.dataset.plDragIndex = String(customIndex);
+      card.addEventListener('dragstart', (ev) => {
+        ev.dataTransfer.setData('text/plain', String(customIndex));
+        card.style.opacity = '0.55';
+      });
+      card.addEventListener('dragend', () => {
+        card.style.opacity = '';
+      });
+      card.addEventListener('dragover', (ev) => {
+        ev.preventDefault();
+      });
+      card.addEventListener('drop', (ev) => {
+        ev.preventDefault();
+        const fromIdx = Number(ev.dataTransfer.getData('text/plain'));
+        const toIdx = customIndex;
+        if (!Number.isInteger(fromIdx) || fromIdx === toIdx || fromIdx < 0 || fromIdx >= customPlaylists.length) return;
+        const [moved] = customPlaylists.splice(fromIdx, 1);
+        customPlaylists.splice(toIdx, 0, moved);
+        syncDesktopPlaylistMetaIntoStats();
+        writeAccountJson('sunify_custom_playlists', customPlaylists);
+        writeAccountJson('sunify_track_analytics', trackAnalytics);
+        renderLibraryItems();
+      });
+    }
 
     let coverHTML = '';
     if (item.coverClass) {
-      coverHTML = `<div class="lib-card-cover ${item.coverClass}"><i class="fa-solid ${item.icon}"></i></div>`;
+      coverHTML = `<div class="lib-card-cover ${escapeHtml(item.coverClass)}"><i class="fa-solid ${escapeHtml(item.icon || 'fa-music')}"></i></div>`;
     } else {
-      coverHTML = `<div class="lib-card-cover" style="background: url('${item.cover || item.thumbnail || ''}') center/cover, #b45309;"><i class="fa-solid fa-music"></i></div>`;
+      const collageThumbs = Array.isArray(item.tracks)
+        ? item.tracks.map((t) => safeImgUrl(t?.thumbnail)).filter(Boolean).slice(0, 4)
+        : [];
+      const rawCover = safeImgUrl(item.cover || item.thumbnail);
+      if (collageThumbs.length >= 4 && (!rawCover || rawCover.startsWith('data:image/svg+xml'))) {
+        coverHTML = `<div class="lib-card-cover lib-card-collage"><div class="lib-collage-grid">${collageThumbs.map((src) => `<img src="${escapeHtml(src)}" alt="" loading="lazy" />`).join('')}</div></div>`;
+      } else {
+        const bgStyle = rawCover ? `background-image: url(&quot;${escapeHtml(rawCover)}&quot;);` : 'background-color: #1e2436;';
+        coverHTML = `<div class="lib-card-cover" style="${bgStyle} background-size: cover; background-position: center;">${rawCover ? '' : '<i class="fa-solid fa-music"></i>'}</div>`;
+      }
     }
 
+    const safeName = escapeHtml(item.name);
+    const safeSub = escapeHtml(
+      item.description ? item.description : `${item.tracks ? item.tracks.length : 0} şarkı • ${item.author || 'Sunify'}`
+    );
     card.innerHTML = `
       ${coverHTML}
       <div class="lib-card-info">
-        <h3>${item.name}</h3>
-        <span>${item.tracks ? item.tracks.length : 0} şarkı • ${item.author}</span>
+        <h3 class="lib-card-title">${safeName}</h3>
+        <span class="lib-card-sub">${safeSub}</span>
       </div>
     `;
 
@@ -1610,6 +1699,7 @@ function renderLibraryItems() {
         type: item.type,
         name: item.name,
         author: item.author,
+        description: item.description || '',
         cover:
           item.cover ||
           item.thumbnail ||
@@ -2675,10 +2765,26 @@ function openPlaylistDetailView(playlist) {
   activePlaylistData = playlist;
   plHeroTitle.textContent = playlist.name;
   plHeroAuthor.textContent = playlist.author || 'Sunify Koleksiyonu';
-  plHeroImg.src =
+  const plHeroDescEl = document.getElementById('plHeroDescription');
+  if (plHeroDescEl) {
+    const desc = String(playlist.description || '').trim();
+    plHeroDescEl.textContent = desc;
+    plHeroDescEl.hidden = !desc;
+  }
+  const editMetaBtn = document.getElementById('plEditMetaBtn');
+  if (editMetaBtn) {
+    const isCustom = !playlist.sourceUrl && customPlaylists.some((p) => p.id === playlist.id);
+    editMetaBtn.hidden = !isCustom;
+  }
+  const heroCoverSrc =
     playlist.cover ||
     playlist.thumbnail ||
     PLACEHOLDER_COVER;
+  plHeroImg.src = heroCoverSrc;
+  const safeHeroUrl = safeImgUrl(heroCoverSrc);
+  if (viewPlaylistDetail) {
+    viewPlaylistDetail.style.setProperty('--pl-hero-bg', safeHeroUrl ? `url("${safeHeroUrl.replace(/"/g, '%22')}")` : 'none');
+  }
   plHeroStats.innerHTML = `<i class="fa-solid fa-music"></i> ${playlist.tracks.length} parça • Dinlemeye hazır`;
   const savePlaylistBtn = document.getElementById('plSaveLibraryBtn');
   if (savePlaylistBtn) {
@@ -2700,7 +2806,7 @@ function openPlaylistDetailView(playlist) {
 
   renderPlaylistTracks(playlist.tracks);
   prefetchTrackBatch(playlist.tracks, 5);
-  if (playlist.tracks.length) loadPlaylistRecommendations(playlist);
+  loadPlaylistRecommendations(playlist);
 
   void transitionAppView(viewPlaylistDetail, null, { scrollTop: 0, smoothScroll: true });
 
@@ -2851,13 +2957,15 @@ function renderPlaylistTracks(tracks) {
     row.__sunifyTrackList = tracks;
     row.__sunifyTrackIndex = index;
     bindTrackAudioPrefetch(row, track);
+    const thumbSrc = safeImgUrl(track.thumbnail) || PLACEHOLDER_COVER;
     row.innerHTML = `
-      <img class="pl-track-thumb" src="${track.thumbnail || 'https://via.placeholder.com/50'}" alt="${track.title}">
+      <span class="pl-track-index">${index + 1}</span>
+      <img class="pl-track-thumb" src="${escapeHtml(thumbSrc)}" alt="${escapeHtml(track.title)}" loading="lazy" />
       <div class="pl-track-details">
-        <div class="pl-track-name">${track.title}</div>
+        <div class="pl-track-name">${escapeHtml(track.title)}</div>
         <div class="pl-track-artist">
           ${track.explicit ? '<span class="pl-explicit-badge">E</span>' : ''}
-          ${track.artist}
+          ${escapeHtml(track.artist || 'Sanatçı')}
         </div>
       </div>
       <span class="pl-track-time">${formatTime(track.duration)}</span>
@@ -2871,8 +2979,22 @@ function renderPlaylistTracks(tracks) {
         <button class="pl-action-icon-btn delete-track" title="Şarkıyı Listeden Sil">
           <i class="fa-solid fa-trash"></i>
         </button>
+        <button class="pl-action-icon-btn more-track" title="Diğer Seçenekler">
+          <i class="fa-solid fa-ellipsis-vertical"></i>
+        </button>
       </div>
     `;
+
+    const moreBtn = row.querySelector('.more-track');
+    if (moreBtn) {
+      moreBtn.onclick = (e) => {
+        e.stopPropagation();
+        if (typeof window.sunifyOpenTrackContextMenu === 'function') {
+          const rect = moreBtn.getBoundingClientRect();
+          window.sunifyOpenTrackContextMenu(track, rect.left - 160, rect.bottom + 4, tracks, index);
+        }
+      };
+    }
 
     // Butonlara tıklanınca şarkının çalmasını engelle (stopPropagation)
     const dlBtn = row.querySelector('.download-track');
@@ -3766,7 +3888,19 @@ async function playSelectedTrack(track, playlist = [], index = 0, options = {}) 
   // Discord RPC ve Şarkı Sözlerini parallel yükle
   syncDiscordRPC(track, 0, track.duration || 180, false);
   lyricsRefetchedForDuration = false;
+  lastAutoSyncKey = '';
+  lastAutoSyncConfidence = '';
+  startDesktopOnsetProbe(track);
   loadTrackLyrics(track.title, track.artist, track.duration);
+  window.SunifyDesktopAddons?.onTrackChanged(track);
+  window.SunifyAudioFX?.init(audio);
+  window.SunifyAudioFX?.resume();
+  window.SunifyAudioFX?.reapplyToAudio();
+  window.SunifyAudioFX?.fadeInForNewTrack();
+  if (Number(options.startAtSec) > 0) {
+    const startSec = Number(options.startAtSec);
+    audio.addEventListener('loadedmetadata', () => seekAudioTo(startSec), { once: true });
+  }
 
   if (viewPlaylistDetail.classList.contains('active') && activePlaylistData) {
     renderPlaylistTracks(activePlaylistData.tracks);
@@ -3780,7 +3914,8 @@ async function playSelectedTrack(track, playlist = [], index = 0, options = {}) 
       audio.src = localUrl;
       audio.preload = 'auto';
       audio.load();
-      await audio.play();
+      window.SunifyAudioFX?.reapplyToAudio();
+      if (options.autoPlay !== false) await audio.play();
     } else {
       const videoId = getTrackYouTubeVideoId(track);
       const playbackQuery = String(track.query || `${track.artist || ''} ${track.title || ''}`).trim();
@@ -3794,7 +3929,8 @@ async function playSelectedTrack(track, playlist = [], index = 0, options = {}) 
       try {
         audio.preload = 'auto';
         audio.load();
-        await audio.play();
+        window.SunifyAudioFX?.reapplyToAudio();
+        if (options.autoPlay !== false) await audio.play();
       } catch (firstPlaybackError) {
         if (thisSession !== playSessionId) return;
         const recovered = await retryTrackWithAlternateSource(activeAudioFallback);
@@ -3965,8 +4101,15 @@ async function loadTrackLyrics(title, artist, duration, preferredSource = 'auto'
   lyricsHaveTimestamps = false;
   activeLyricIndex = -1;
   lyricsFetchedDuration = Number(duration) || 0;
-  userLyricOffset = getStoredLyricOffset(currentTrack);
-  refreshLyricOffsetDisplay();
+  lastFetchedLyricsDuration = 0;
+  lastAutoSyncKey = '';
+  setLyricsAlignMode(false);
+  const hasManual = hasStoredManualLyricOffset(currentTrack);
+  userLyricOffset = hasManual ? getStoredLyricOffset(currentTrack) : 0;
+  userLyricOffsetIsAuto = false;
+  refreshLyricOffsetDisplay({ persistManual: false });
+  const hintEl = document.getElementById('autoLyricsSyncHint');
+  if (hintEl) hintEl.textContent = hasManual ? 'Bu parça için manuel ayar kayıtlı' : (autoLyricsSyncEnabled ? 'Otomatik senkron hazır' : 'Otomatik senkron kapalı');
   const offsetTrigger = document.getElementById('lyricsOffsetTriggerBtn');
   if (offsetTrigger) {
     offsetTrigger.disabled = true;
@@ -4001,6 +4144,7 @@ async function loadTrackLyrics(title, artist, duration, preferredSource = 'auto'
     if (!data.success && safeSource !== 'auto') data = await requestSource('auto');
     if (requestId !== lyricsRequestId) return;
 
+    lastFetchedLyricsDuration = Number(data.lyricsDuration) || 0;
     const synced = String(data.syncedLyrics || '').trim();
     const plain = String(data.plainLyrics || '').trim();
     if (data.success && synced) {
@@ -4009,6 +4153,7 @@ async function loadTrackLyrics(title, artist, duration, preferredSource = 'auto'
         lyricsHaveTimestamps = true;
         renderSyncedLyrics(parsedLyrics);
         startLyricsSyncAnimation();
+        runDesktopAutoLyricsSync(detectedOnsetSec);
       }
       else if (plain) {
         renderPlainLyrics(plain);
@@ -4083,7 +4228,20 @@ function renderSyncedLyrics(lyrics) {
     });
 
     p.onclick = () => {
-      seekAudioTo(item.time);
+      if (lyricsAlignMode) {
+        userLyricOffset = Math.round(((audio.currentTime || 0) - item.time) * 10) / 10;
+        userLyricOffsetIsAuto = false;
+        setLyricsAlignMode(false);
+        refreshLyricOffsetDisplay({ persistManual: true });
+        const hEl = document.getElementById('autoLyricsSyncHint');
+        if (hEl) hEl.textContent = 'Satıra göre elle hizalandı';
+        showAppNotification(
+          'Sözler Hizalandı',
+          `Bu parça için söz gecikmesi ${userLyricOffset >= 0 ? '+' : ''}${userLyricOffset.toFixed(1)}s olarak kaydedildi.`
+        );
+        return;
+      }
+      seekAudioTo(Math.max(0, item.time + userLyricOffset));
     };
     lyricsLinesContainer.appendChild(p);
     renderedLyricLines.push({ element: p, words: wordElements });
@@ -4176,28 +4334,125 @@ function renderPlainLyrics(plainText) {
   });
 }
 
-// 10. KELİME KELİME SENKRONİZE ANİMASYON (HASSAS METRONOM SENKRONİZASYONU & KULLANICI GECİKME AYARI)
+// 10. KELİME KELİME SENKRONİZE ANİMASYON (OTOMATİK SENKRONİZASYON & KULLANICI GECİKME AYARI)
 let activeLyricIndex = -1;
 let lyricsFetchedDuration = 0;
 let lyricsRefetchedForDuration = false;
-let userLyricOffset = 0; // Saniye cinsinden gecikme (+ / -). Artık her şarkı için ayrı saklanır.
+let lastFetchedLyricsDuration = 0;
+let userLyricOffset = 0; // Pozitif değer sözleri geciktirir; negatif değer erkene alır.
+let userLyricOffsetIsAuto = false;
+let autoLyricsSyncEnabled = localStorage.getItem('sunify_auto_lyrics_sync') !== 'false';
+let lyricsAlignMode = false;
+let lastAutoSyncKey = '';
+let lastAutoSyncConfidence = '';
+let detectedOnsetSec = -1;
+let onsetProbeTimer = null;
 let refreshLyricOffsetDisplay = () => {};
 const lyricOffsetKey = (track) => `${String(track?.artist || '').trim().toLowerCase()}|${String(track?.title || '').trim().toLowerCase()}`;
 function readLyricOffsets() {
   try { return JSON.parse(localStorage.getItem('sunify_lyric_offsets') || '{}') || {}; } catch { return {}; }
 }
+function hasStoredManualLyricOffset(track) {
+  if (!track || !track.title) return false;
+  return Object.prototype.hasOwnProperty.call(readLyricOffsets(), lyricOffsetKey(track));
+}
 function getStoredLyricOffset(track) {
   const value = Number(readLyricOffsets()[lyricOffsetKey(track)]);
   return Number.isFinite(value) ? value : 0;
 }
-function saveLyricOffset(track, value) {
+function saveLyricOffset(track, value, remove = false) {
   if (!track || !track.title) return;
   const offsets = readLyricOffsets();
   const key = lyricOffsetKey(track);
-  if (!value) delete offsets[key]; else offsets[key] = value;
+  if (remove) delete offsets[key];
+  else offsets[key] = Math.max(-45, Math.min(45, Math.round((Number(value) || 0) * 10) / 10));
   const keys = Object.keys(offsets);
   if (keys.length > 400) keys.slice(0, keys.length - 400).forEach((old) => delete offsets[old]);
   try { localStorage.setItem('sunify_lyric_offsets', JSON.stringify(offsets)); } catch {}
+}
+
+function setLyricsAlignMode(enabled) {
+  lyricsAlignMode = Boolean(enabled);
+  const banner = document.getElementById('lyricsAlignBanner');
+  if (banner) banner.hidden = !lyricsAlignMode;
+  lyricsLinesContainer?.classList.toggle('lyrics-aligning', lyricsAlignMode);
+}
+
+function stopDesktopOnsetProbe() {
+  if (onsetProbeTimer) {
+    clearInterval(onsetProbeTimer);
+    onsetProbeTimer = null;
+  }
+}
+
+function startDesktopOnsetProbe(track) {
+  stopDesktopOnsetProbe();
+  detectedOnsetSec = -1;
+  if (!track || !autoLyricsSyncEnabled || hasStoredManualLyricOffset(track)) return;
+  const targetKey = lyricOffsetKey(track);
+  onsetProbeTimer = setInterval(() => {
+    if (!currentTrack || lyricOffsetKey(currentTrack) !== targetKey) {
+      stopDesktopOnsetProbe();
+      return;
+    }
+    const t = Number(audio.currentTime) || 0;
+    if (t > 22 || lastAutoSyncConfidence === 'high') {
+      stopDesktopOnsetProbe();
+      return;
+    }
+    if (audio.paused || audio.ended) return;
+    const rms = window.SunifyAudioFX?.getAudioRmsLevel?.();
+    if (typeof rms !== 'number' || rms < 0) return;
+    if (rms >= 0.025) {
+      stopDesktopOnsetProbe();
+      if (t >= 1.5 && t <= 22) {
+        detectedOnsetSec = Math.round(t * 10) / 10;
+        runDesktopAutoLyricsSync(detectedOnsetSec);
+      }
+    }
+  }, 150);
+}
+
+async function runDesktopAutoLyricsSync(extraOnsetSec = -1) {
+  if (!autoLyricsSyncEnabled || !lyricsHaveTimestamps || !parsedLyrics.length || !currentTrack) return;
+  if (hasStoredManualLyricOffset(currentTrack)) return;
+
+  const actualDuration = Number(audio.duration) || Number(currentTrack.duration) || 0;
+  const firstLyricTime = Number(parsedLyrics[0]?.time) || 0;
+  const lastLyricTime = Number(parsedLyrics[parsedLyrics.length - 1]?.time) || 0;
+  const videoId = String(currentTrack.id || '');
+  const onsetPart = extraOnsetSec > 0 ? Math.round(extraOnsetSec * 2) : 0;
+  const dedupeKey = `${lyricOffsetKey(currentTrack)}|${videoId}|${Math.round(actualDuration)}|${Math.round(lastFetchedLyricsDuration)}|${onsetPart}`;
+  if (dedupeKey === lastAutoSyncKey) return;
+  lastAutoSyncKey = dedupeKey;
+
+  const trackSnapshotKey = lyricOffsetKey(currentTrack);
+  try {
+    const qs = new URLSearchParams({
+      videoId,
+      actualDuration: String(actualDuration || 0),
+      lyricsDuration: String(lastFetchedLyricsDuration || 0),
+      firstLyricTime: String(firstLyricTime),
+      lastLyricTime: String(lastLyricTime),
+      audioOnsetSec: String(extraOnsetSec > 0 ? extraOnsetSec : -1),
+    });
+    const resp = await fetch(`${API_BASE}/lyrics-sync-offset?${qs.toString()}`);
+    if (!resp.ok) return;
+    const data = await resp.json();
+    if (!currentTrack || lyricOffsetKey(currentTrack) !== trackSnapshotKey) return;
+    if (hasStoredManualLyricOffset(currentTrack) || !autoLyricsSyncEnabled) return;
+
+    lastAutoSyncConfidence = String(data.confidence || '');
+    if (lastAutoSyncConfidence === 'high') stopDesktopOnsetProbe();
+
+    const nextOffset = Math.round((Number(data.offsetSec) || 0) * 10) / 10;
+    userLyricOffset = nextOffset;
+    userLyricOffsetIsAuto = true;
+    refreshLyricOffsetDisplay({ persistManual: false });
+
+    const hintEl = document.getElementById('autoLyricsSyncHint');
+    if (hintEl && data.reason) hintEl.textContent = data.reason;
+  } catch {}
 }
 
 async function showRuntimeDiagnostics() {
@@ -4507,8 +4762,8 @@ function setupAudioEvents() {
   function positionEqualizerPopover() {
     if (!equalizerBtn || !equalizerPopover) return;
     const rect = equalizerBtn.getBoundingClientRect();
-    const panelHeight = equalizerPopover.getBoundingClientRect().height || 260;
-    equalizerPopover.style.left = `${Math.max(8, Math.min(window.innerWidth - 326, rect.left + rect.width / 2 - 155))}px`;
+    const panelHeight = equalizerPopover.getBoundingClientRect().height || 360;
+    equalizerPopover.style.left = `${Math.max(8, Math.min(window.innerWidth - 360, rect.left + rect.width / 2 - 172))}px`;
     equalizerPopover.style.top = `${Math.max(8, rect.top - panelHeight - 12)}px`;
     equalizerPopover.style.right = 'auto';
     equalizerPopover.style.bottom = 'auto';
@@ -4528,7 +4783,7 @@ function setupAudioEvents() {
         positionEqualizerPopover();
         try {
           initializeAudioEqualizer();
-          await audioContext.resume();
+          await audioContext?.resume?.();
           if (equalizerStatus) equalizerStatus.textContent = 'Filtreler canlı sese uygulanıyor.';
         } catch (error) {
           equalizerPopover?.classList.remove('open');
@@ -4545,7 +4800,7 @@ function setupAudioEvents() {
       next[Number(slider.dataset.eqBand)] = Number(slider.value);
       try {
         initializeAudioEqualizer();
-        await audioContext.resume();
+        await audioContext?.resume?.();
         await applyEqualizerGains(next);
         if (equalizerStatus) equalizerStatus.textContent = 'Özel ekolayzer ayarları uygulanıyor.';
       } catch (error) { showAppNotification('Ekolayzer uygulanamadı', error.message, true); }
@@ -4556,7 +4811,7 @@ function setupAudioEvents() {
     button.addEventListener('click', async () => {
       try {
         initializeAudioEqualizer();
-        await audioContext.resume();
+        await audioContext?.resume?.();
         await applyEqualizerGains(EQ_PRESETS[button.dataset.eqPreset]);
         if (equalizerStatus) equalizerStatus.textContent = `${button.textContent.trim()} profili canlı sese uygulanıyor.`;
       } catch (error) { showAppNotification('Ekolayzer uygulanamadı', error.message, true); }
@@ -4823,6 +5078,22 @@ function setupAudioEvents() {
       lastTrackedTime = current;
     }
 
+    window.SunifyAudioFX?.handleTimeUpdate({
+      currentTime: current,
+      duration,
+      trackKey: currentTrack ? `${currentTrack.artist || ''}|${currentTrack.title || ''}` : '',
+      isPaused: audio.paused,
+      isRepeatOne: repeatMode === 'one',
+      onCrossfadeTrigger: () => {
+        if (currentPlaylist.length > 1) playNextTrack({ allowSimilar: true });
+      },
+    });
+    if (navigator.mediaSession?.setPositionState && Number.isFinite(duration) && duration > 0 && current <= duration) {
+      try {
+        navigator.mediaSession.setPositionState({ duration, playbackRate: audio.playbackRate || 1, position: Math.max(0, current) });
+      } catch {}
+    }
+
     // Pencere simge durumundayken (alta alındığında) ana pencerenin DOM'una hiç dokunma!
     if (!isWindowMinimized && !document.hidden) {
       const durationSec = Math.floor(duration);
@@ -4938,10 +5209,13 @@ function setupAudioEvents() {
   // Şarkının gerçek süresi sonradan öğrenilirse sözleri doğru sürümle yeniden eşleştir.
   audio.addEventListener('loadedmetadata', () => {
     const real = audio.duration;
-    if (!currentTrack || !Number.isFinite(real) || real <= 0 || lyricsRefetchedForDuration) return;
-    if (lyricsFetchedDuration > 0 && Math.abs(lyricsFetchedDuration - real) <= 3) return;
-    lyricsRefetchedForDuration = true;
-    loadTrackLyrics(currentTrack.title, currentTrack.artist, real);
+    if (!currentTrack || !Number.isFinite(real) || real <= 0) return;
+    if (!lyricsRefetchedForDuration && (lyricsFetchedDuration <= 0 || Math.abs(lyricsFetchedDuration - real) > 3)) {
+      lyricsRefetchedForDuration = true;
+      loadTrackLyrics(currentTrack.title, currentTrack.artist, real);
+      return;
+    }
+    runDesktopAutoLyricsSync(detectedOnsetSec);
   });
   progressBarContainer.onkeydown = (e) => {
     if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
@@ -4982,6 +5256,12 @@ function setupAudioEvents() {
       trackSongCompletedEvent(endedTrack);
     }
     resetListenSession(endedTrack);
+    if (window.SunifyAudioFX?.notifyTrackEnded()) {
+      isPlaying = false;
+      updatePlayPauseIcons(false);
+      window.SunifyRealtime?.notifyLocalPlaybackChanged();
+      return;
+    }
     if (repeatMode === 'one') {
       audio.currentTime = 0;
       audio.play().catch(() => {});
@@ -5144,6 +5424,7 @@ async function applyCoverAdaptiveColor(coverUrl) {
     document.body.style.setProperty('--cover-color-solid', `rgb(${r}, ${g}, ${b})`);
     document.body.style.setProperty('--cover-color-soft', `rgba(${r}, ${g}, ${b}, 0.22)`);
     document.body.style.setProperty('--cover-accent-rgb', `${r}, ${g}, ${b}`);
+    document.documentElement.style.setProperty('--cover-rgb', `${r}, ${g}, ${b}`);
     document.body.style.setProperty('--accent-color', accentHex);
     document.body.style.setProperty('--accent-strong', `color-mix(in srgb, ${accentHex} 82%, white)`);
     document.body.style.setProperty('--accent-soft', `rgba(${r}, ${g}, ${b}, 0.18)`);
@@ -5311,13 +5592,22 @@ function setupLyricsSync() {
   const offsetMinusStepBtn = document.getElementById('offsetMinusStepBtn');
   const offsetPlusStepBtn = document.getElementById('offsetPlusStepBtn');
   const offsetResetBtn = document.getElementById('offsetResetBtn');
+  const autoLyricsSyncToggle = document.getElementById('autoLyricsSyncToggle');
+  const autoLyricsSyncHint = document.getElementById('autoLyricsSyncHint');
+  const lyricsAlignModeBtn = document.getElementById('lyricsAlignModeBtn');
+  const lyricsAlignCancelBtn = document.getElementById('lyricsAlignCancelBtn');
 
-  function updateOffsetDisplay() {
-    userLyricOffset = Math.max(-10, Math.min(10, Math.round((Number(userLyricOffset) || 0) * 10) / 10));
+  function updateOffsetDisplay(opts = {}) {
+    userLyricOffset = Math.max(-45, Math.min(45, Math.round((Number(userLyricOffset) || 0) * 10) / 10));
     const formatted = `${userLyricOffset >= 0 ? '+' : ''}${userLyricOffset.toFixed(1)}s`;
-    if (lyricsOffsetLabel) lyricsOffsetLabel.textContent = formatted;
+    if (lyricsOffsetLabel) {
+      lyricsOffsetLabel.textContent = userLyricOffsetIsAuto && Math.abs(userLyricOffset) >= 0.1
+        ? `Oto ${formatted}`
+        : formatted;
+    }
     if (offsetValText) offsetValText.textContent = formatted;
-    saveLyricOffset(currentTrack, userLyricOffset);
+    if (opts.clearManual) saveLyricOffset(currentTrack, 0, true);
+    else if (opts.persistManual) saveLyricOffset(currentTrack, userLyricOffset, false);
     if (offsetTriggerBtn) {
       offsetTriggerBtn.disabled = !lyricsHaveTimestamps;
       offsetTriggerBtn.title = lyricsHaveTimestamps
@@ -5329,6 +5619,39 @@ function setupLyricsSync() {
 
   refreshLyricOffsetDisplay = updateOffsetDisplay;
   updateOffsetDisplay();
+
+  if (autoLyricsSyncToggle) {
+    autoLyricsSyncToggle.checked = autoLyricsSyncEnabled;
+    autoLyricsSyncToggle.onchange = (e) => {
+      autoLyricsSyncEnabled = Boolean(e.target.checked);
+      try { localStorage.setItem('sunify_auto_lyrics_sync', String(autoLyricsSyncEnabled)); } catch {}
+      if (autoLyricsSyncEnabled) {
+        lastAutoSyncKey = '';
+        saveLyricOffset(currentTrack, 0, true);
+        if (autoLyricsSyncHint) autoLyricsSyncHint.textContent = 'Otomatik senkron hesaplanıyor...';
+        runDesktopAutoLyricsSync(detectedOnsetSec);
+      } else {
+        userLyricOffsetIsAuto = false;
+        if (autoLyricsSyncHint) autoLyricsSyncHint.textContent = 'Otomatik senkron kapalı';
+        updateOffsetDisplay();
+      }
+    };
+  }
+
+  if (lyricsAlignModeBtn) {
+    lyricsAlignModeBtn.onclick = (e) => {
+      e.stopPropagation();
+      setLyricsAlignMode(!lyricsAlignMode);
+      offsetPopup?.classList.remove('active');
+    };
+  }
+
+  if (lyricsAlignCancelBtn) {
+    lyricsAlignCancelBtn.onclick = (e) => {
+      e.stopPropagation();
+      setLyricsAlignMode(false);
+    };
+  }
 
   if (offsetTriggerBtn && offsetPopup) {
     offsetTriggerBtn.onclick = (e) => {
@@ -5349,19 +5672,24 @@ function setupLyricsSync() {
       }
     });
 
+    const applyManualDelta = (delta) => {
+      userLyricOffset = Math.round((userLyricOffset + delta) * 10) / 10;
+      userLyricOffsetIsAuto = false;
+      if (autoLyricsSyncHint) autoLyricsSyncHint.textContent = 'Bu parça için manuel ayarlandı';
+      updateOffsetDisplay({ persistManual: true });
+    };
+
     if (offsetMinusStepBtn) {
       offsetMinusStepBtn.onclick = (e) => {
         e.stopPropagation();
-        userLyricOffset = Math.round((userLyricOffset - 0.1) * 10) / 10;
-        updateOffsetDisplay();
+        applyManualDelta(-0.1);
       };
     }
 
     if (offsetPlusStepBtn) {
       offsetPlusStepBtn.onclick = (e) => {
         e.stopPropagation();
-        userLyricOffset = Math.round((userLyricOffset + 0.1) * 10) / 10;
-        updateOffsetDisplay();
+        applyManualDelta(0.1);
       };
     }
 
@@ -5369,10 +5697,20 @@ function setupLyricsSync() {
       offsetResetBtn.onclick = (e) => {
         e.stopPropagation();
         userLyricOffset = 0.0;
-        updateOffsetDisplay();
+        userLyricOffsetIsAuto = false;
+        lastAutoSyncKey = '';
+        updateOffsetDisplay({ clearManual: true });
+        if (autoLyricsSyncEnabled) {
+          if (autoLyricsSyncHint) autoLyricsSyncHint.textContent = 'Otomatik senkron yeniden hesaplanıyor...';
+          runDesktopAutoLyricsSync(detectedOnsetSec);
+        } else {
+          if (autoLyricsSyncHint) autoLyricsSyncHint.textContent = '0.0s değerine sıfırlandı';
+        }
         showAppNotification(
           'Gecikme Sıfırlandı',
-          'Söz senkronizasyonu varsayılan değere getirildi (0.0s).'
+          autoLyricsSyncEnabled
+            ? 'Manuel ayar temizlendi ve otomatik senkron yeniden uygulandı.'
+            : 'Söz senkronizasyonu varsayılan değere getirildi (0.0s).'
         );
       };
     }
@@ -5381,8 +5719,7 @@ function setupLyricsSync() {
       pill.onclick = (e) => {
         e.stopPropagation();
         const delta = parseFloat(pill.dataset.offset || '0');
-        userLyricOffset = Math.round((userLyricOffset + delta) * 10) / 10;
-        updateOffsetDisplay();
+        applyManualDelta(delta);
       };
     });
   }
@@ -6547,8 +6884,9 @@ function initAccountSystem() {
       btnSettingsSyncNow.innerHTML =
         '<i class="fa-solid fa-spinner fa-spin" style="margin-right:6px;"></i>Eşitleniyor...';
       try {
+        await pullFromCloud();
         const pushed = await syncToCloudSilently();
-        if (!pushed) throw new Error('Buluta yazılamadı. Bağlantıyı ve Supabase migration durumunu kontrol edin.');
+        if (!pushed) throw new Error(lastCloudSyncError || 'Buluta yazılamadı. Bağlantıyı ve Supabase migration durumunu kontrol edin.');
         const pulled = await pullFromCloud();
         if (!pulled) throw new Error('Buluta yazıldı ancak sunucudan doğrulanmış veri alınamadı.');
         showAppNotification('Bulut Eşitlemesi', 'Hesap verilerin eşitlendi.');
@@ -6968,33 +7306,191 @@ setupDiscordAccountProfile();
 
 // Buluta Sessiz Veri Gönderme (Push)
 let accountSyncQueue = Promise.resolve();
+let lastCloudSyncError = '';
+
+function compactCloudImageUrl(url) {
+  const s = String(url || '').trim();
+  return /^https?:\/\//i.test(s) ? s.slice(0, 1000) : '';
+}
+
+function compactCloudTrack(track) {
+  if (!track || typeof track !== 'object') return null;
+  const title = String(track.title || '').trim().slice(0, 300);
+  const artist = String(track.artist || '').trim().slice(0, 300);
+  return {
+    id: String(track.id || '').slice(0, 200),
+    title,
+    artist,
+    thumbnail: compactCloudImageUrl(track.thumbnail),
+    duration: Number(track.duration) || 0,
+    query: String(track.query || `${artist} ${title}`.trim()).slice(0, 400),
+  };
+}
+
+function compactCloudPlaylists(list) {
+  return (Array.isArray(list) ? list : [])
+    .filter((pl) => pl && typeof pl === 'object')
+    .map((pl) => {
+      const parsedDate = pl.created_at ? new Date(pl.created_at) : null;
+      const validCreatedAt = parsedDate && !Number.isNaN(parsedDate.getTime()) ? parsedDate.toISOString() : undefined;
+      return {
+        id: String(pl.id || `pl_${Date.now()}`),
+        name: String(pl.name || '').trim().slice(0, 200) || 'Çalma Listesi',
+        cover: compactCloudImageUrl(pl.cover || pl.cover_url),
+        tracks: (Array.isArray(pl.tracks) ? pl.tracks : []).map(compactCloudTrack).filter(Boolean),
+        ...(validCreatedAt ? { created_at: validCreatedAt } : {}),
+      };
+    });
+}
+
+function syncDesktopPlaylistMetaIntoStats() {
+  if (!trackAnalytics || typeof trackAnalytics !== 'object') trackAnalytics = {};
+  const pm = {};
+  (customPlaylists || []).slice(0, 80).forEach((pl, idx) => {
+    if (!pl || !pl.id) return;
+    const cov = String(pl.cover || pl.cover_url || '').trim();
+    const customCover = /^data:image\/(?:jpeg|jpg|png|webp);base64,/i.test(cov) && cov.length <= 48000 ? cov : '';
+    const desc = String(pl.description || '').trim().slice(0, 400);
+    pm[String(pl.id)] = {
+      ...(desc ? { description: desc } : {}),
+      ...(customCover ? { customCover } : {}),
+      order: idx,
+    };
+  });
+  trackAnalytics.__playlistMeta = pm;
+}
+
+function applyDesktopPlaylistMetaToList(playlists, statsObj) {
+  const pm = statsObj && typeof statsObj.__playlistMeta === 'object' ? statsObj.__playlistMeta : {};
+  const mapped = (Array.isArray(playlists) ? playlists : []).map((pl) => {
+    const m = pm[String(pl.id)] || {};
+    return {
+      ...pl,
+      description: m.description || pl.description || '',
+      cover: m.customCover || pl.cover || pl.cover_url || '',
+      tracks: Array.isArray(pl.tracks) ? pl.tracks : [],
+    };
+  });
+  mapped.sort((a, b) => {
+    const oa = pm[String(a.id)]?.order;
+    const ob = pm[String(b.id)]?.order;
+    if (Number.isFinite(oa) && Number.isFinite(ob)) return oa - ob;
+    if (Number.isFinite(oa)) return -1;
+    if (Number.isFinite(ob)) return 1;
+    return 0;
+  });
+  return mapped;
+}
+
+function compactCloudListeningStats(stats) {
+  if (!stats || typeof stats !== 'object' || Array.isArray(stats)) return {};
+  const map = new Map();
+  for (const [origKey, v] of Object.entries(stats)) {
+    if (origKey === '__dailyLog' || origKey === '__meta' || origKey === '__playlistMeta') continue;
+    if (!v || typeof v !== 'object' || !v.title) continue;
+    const title = String(v.title || '').trim().slice(0, 300);
+    const artist = String(v.artist || '').trim().slice(0, 300);
+    const key = `${artist} - ${title}`.trim().toLowerCase();
+    if (!key) continue;
+    const prev = map.get(key) || {};
+    const prevMs = Date.parse(prev.lastPlayed || '') || 0;
+    const curMs = Date.parse(v.lastPlayed || '') || 0;
+    const days = [...new Set([...(Array.isArray(prev.days) ? prev.days : []), ...(Array.isArray(v.days) ? v.days : [])])].slice(-7);
+    map.set(key, {
+      id: String(v.id || prev.id || '').slice(0, 200),
+      title: (curMs >= prevMs ? title : prev.title) || title,
+      artist: (curMs >= prevMs ? artist : prev.artist) || artist,
+      thumbnail: compactCloudImageUrl(v.thumbnail) || prev.thumbnail || '',
+      duration: Number(v.duration) || Number(prev.duration) || 0,
+      query: String(v.query || prev.query || `${artist} ${title}`.trim()).slice(0, 400),
+      playCount: Math.max(Number(prev.playCount) || 0, Number(v.playCount ?? v.count) || 0),
+      totalSeconds: Math.max(Number(prev.totalSeconds) || 0, Number(v.totalSeconds) || 0),
+      lastPlayed: curMs >= prevMs ? (v.lastPlayed || prev.lastPlayed || '') : (prev.lastPlayed || v.lastPlayed || ''),
+      days,
+    });
+  }
+  const entries = [...map.entries()]
+    .sort((a, b) => ((Number(b[1].playCount) || 0) - (Number(a[1].playCount) || 0))
+      || ((Date.parse(b[1].lastPlayed || '') || 0) - (Date.parse(a[1].lastPlayed || '') || 0)))
+    .slice(0, 1500);
+  const out = Object.fromEntries(entries);
+  if (stats.__dailyLog && typeof stats.__dailyLog === 'object') {
+    const cleanLog = {};
+    Object.entries(stats.__dailyLog)
+      .filter(([dk]) => /^\d{4}-\d{2}-\d{2}$/.test(dk))
+      .sort(([a], [b]) => b.localeCompare(a))
+      .slice(0, 90)
+      .forEach(([dk, sec]) => {
+        const val = Math.max(0, Math.floor(Number(sec) || 0));
+        if (val > 0) cleanLog[dk] = val;
+      });
+    out.__dailyLog = cleanLog;
+  }
+  if (stats.__meta && typeof stats.__meta === 'object') {
+    out.__meta = { dailyGoalMinutes: Math.max(10, Math.min(300, Number(stats.__meta.dailyGoalMinutes) || 30)) };
+  }
+  if (stats.__playlistMeta && typeof stats.__playlistMeta === 'object') {
+    out.__playlistMeta = stats.__playlistMeta;
+  }
+  return out;
+}
+
 async function syncToCloudSilently() {
   if (accountCloudSyncTimer) {
     clearTimeout(accountCloudSyncTimer);
     accountCloudSyncTimer = null;
   }
   const session = currentAuthSession;
-  if (!session?.access_token) return false;
+  if (!session?.access_token) {
+    lastCloudSyncError = 'Aktif hesap oturumu bulunamadı.';
+    return false;
+  }
+  syncDesktopPlaylistMetaIntoStats();
   const payload = JSON.stringify({
-    playlists: customPlaylists,
-    likedTracks,
-    listeningStats: trackAnalytics,
+    playlists: compactCloudPlaylists(customPlaylists),
+    likedTracks: (Array.isArray(likedTracks) ? likedTracks : []).map(compactCloudTrack).filter(Boolean),
+    listeningStats: compactCloudListeningStats(trackAnalytics),
   });
+  const payloadKb = Math.round(payload.length / 1024);
   const performSync = async () => {
     try {
-      const response = await fetch(`${API_BASE}/sync/push`, {
+      let activeSession = currentAuthSession || session;
+      if (!activeSession?.access_token?.startsWith('local_session_') && activeSession?.access_token) {
+        const validated = await validateAndRefreshAccountSession(activeSession);
+        if (validated && validated !== activeSession && currentAuthSession?.user?.id === activeSession.user?.id) {
+          activeSession = validated;
+          currentAuthSession = SunifyAccountStore.setActive(validated);
+          knownProfiles = SunifyAccountStore.list();
+          window.sunifyUpdateProfileUI?.();
+        }
+      }
+      const sendPush = (token) => fetch(`${API_BASE}/sync/push`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${session.access_token}`,
+          Authorization: `Bearer ${token}`,
         },
         body: payload,
       });
+      let response = await sendPush(activeSession.access_token);
+      if (response.status === 401 && activeSession.refresh_token) {
+        const refreshed = await validateAndRefreshAccountSession(activeSession);
+        if (refreshed?.access_token) {
+          if (currentAuthSession?.user?.id === activeSession.user?.id) {
+            currentAuthSession = SunifyAccountStore.setActive(refreshed);
+            knownProfiles = SunifyAccountStore.list();
+            window.sunifyUpdateProfileUI?.();
+          }
+          response = await sendPush(refreshed.access_token);
+        }
+      }
       const result = await response.json();
-      if (!response.ok) throw new Error(result.error || 'Senkronizasyon gönderilemedi.');
+      if (!response.ok) throw new Error(result.error || `Senkronizasyon gönderilemedi (HTTP ${response.status}).`);
+      lastCloudSyncError = '';
       return true;
     } catch (error) {
-      console.warn('Bulut eşitleme gönderilemedi:', error.message);
+      lastCloudSyncError = `${error.message || 'Buluta yazılamadı.'} (${payloadKb} KB)`;
+      console.warn('Bulut eşitleme gönderilemedi:', lastCloudSyncError);
       return false;
     }
   };
@@ -7026,32 +7522,6 @@ async function pullFromCloud() {
   accountCloudSyncPaused += 1;
 
   try {
-    if (currentAuthSession.user?.email?.trim().toLowerCase() === SUNIFY_ADMIN_EMAIL) {
-      const resetMarker = `sunify_account_partition_reset_${requestingUserId}`;
-      if (!localStorage.getItem(resetMarker)) {
-        const resetResponse = await fetch(`${API_BASE}/sync/reset-own-data`, {
-          method: 'POST',
-          headers: { Authorization: `Bearer ${currentAuthSession.access_token}` },
-        });
-        const resetResult = await resetResponse.json();
-        if (!resetResponse.ok) throw new Error(resetResult.error || 'Hesap verileri ayrıştırılamadı.');
-        if (currentAuthSession?.user?.id !== requestingUserId) return false;
-        customPlaylists = [];
-        likedTracks = [];
-        recentHistory = [];
-        trackAnalytics = {};
-        searchHistory = [];
-        ACCOUNT_DATA_KEYS.forEach((key) => writeAccountJson(key, key === 'sunify_custom_playlists' || key === 'sunify_liked' || key === 'sunify_recent_tracks' || key === 'sunify_search_history' ? [] : {}));
-        localStorage.setItem(resetMarker, 'true');
-        renderLibraryItems();
-        renderRecentHistory();
-        renderDailyMixes();
-        renderNowPlayingDualGrid();
-        renderListeningStats();
-        updateLikeButtonUI();
-      }
-    }
-
     const res = await fetch(`${API_BASE}/sync/pull`, {
       headers: {
         Authorization: `Bearer ${currentAuthSession.access_token}`,
@@ -7061,20 +7531,82 @@ async function pullFromCloud() {
     if (currentAuthSession?.user?.id !== requestingUserId) return false;
     if (!res.ok) throw new Error(data.error || 'Bulut verisi alınamadı.');
 
-    if (Array.isArray(data.playlists)) {
-      customPlaylists = data.playlists.map((cloudPlaylist) => ({
-        ...cloudPlaylist,
-        cover: cloudPlaylist.cover || cloudPlaylist.cover_url || '',
-        tracks: Array.isArray(cloudPlaylist.tracks) ? cloudPlaylist.tracks : [],
-      }));
-      writeAccountJson('sunify_custom_playlists', customPlaylists);
-      renderLibraryItems();
+    // Eğer bulut hesabı henüz boşsa ve bu cihazda aynı e-postaya ait eski yerel profil verisi varsa otomatik aktar
+    const email = String(currentAuthSession.user?.email || '').trim().toLowerCase();
+    const hasCloudPlaylists = Array.isArray(data.playlists) && data.playlists.length > 0;
+    const hasCloudLiked = Array.isArray(data.analytics?.liked_tracks) && data.analytics.liked_tracks.length > 0;
+    const hasCloudStats = data.analytics?.listening_stats && Object.keys(data.analytics.listening_stats).length > 0;
+    if (!hasCloudPlaylists && !hasCloudLiked && !hasCloudStats && email) {
+      const siblingIds = new Set();
+      try {
+        SunifyAccountStore.list()
+          .filter((p) => String(p.email || '').trim().toLowerCase() === email && p.id !== requestingUserId)
+          .forEach((p) => siblingIds.add(p.id));
+      } catch {}
+      for (let idx = 0; idx < localStorage.length; idx += 1) {
+        const k = localStorage.key(idx) || '';
+        const m = k.match(/^sunify_account_(.+?)_sunify_(?:track_analytics|custom_playlists|liked)$/);
+        if (m && m[1] !== requestingUserId && m[1] !== 'guest') {
+          if (m[1].startsWith('usr_') || siblingIds.has(m[1])) siblingIds.add(m[1]);
+        }
+      }
+      let recoveredAny = false;
+      for (const oldId of siblingIds) {
+        const readOld = (key, fallback) => {
+          try {
+            const raw = localStorage.getItem(`sunify_account_${oldId}_${key}`);
+            return raw ? JSON.parse(raw) : fallback;
+          } catch {
+            return fallback;
+          }
+        };
+        const oldPl = readOld('sunify_custom_playlists', []);
+        const oldLiked = readOld('sunify_liked', []);
+        const oldStats = readOld('sunify_track_analytics', {});
+        const oldRecent = readOld('sunify_recent_tracks', []);
+        const oldSearch = readOld('sunify_search_history', []);
+        const oldFb = readOld('sunify_recommendation_feedback', null);
+        if ((Array.isArray(oldPl) && oldPl.length) || (Array.isArray(oldLiked) && oldLiked.length) || (oldStats && Object.keys(oldStats).length)) {
+          if (Array.isArray(oldPl) && oldPl.length && !customPlaylists.length) customPlaylists = oldPl;
+          if (Array.isArray(oldLiked) && oldLiked.length && !likedTracks.length) likedTracks = oldLiked;
+          if (oldStats && Object.keys(oldStats).length && !Object.keys(trackAnalytics || {}).length) trackAnalytics = oldStats;
+          if (Array.isArray(oldRecent) && oldRecent.length && !recentHistory.length) recentHistory = oldRecent;
+          if (Array.isArray(oldSearch) && oldSearch.length && !searchHistory.length) searchHistory = oldSearch;
+          if (oldFb && !recommendationFeedback?.liked?.length && !recommendationFeedback?.dismissed?.length) recommendationFeedback = oldFb;
+          recoveredAny = true;
+        }
+      }
+      if (recoveredAny) {
+        persistActiveAccountData(currentAuthSession);
+        renderLibraryItems();
+        renderRecentHistory();
+        renderDailyMixes();
+        renderNowPlayingDualGrid();
+        renderListeningStats();
+        updateLikeButtonUI();
+        void syncToCloudSilently();
+        return true;
+      }
     }
 
     const analytics = data.analytics || {};
     likedTracks = Array.isArray(analytics.liked_tracks) ? analytics.liked_tracks : [];
-    trackAnalytics = analytics.listening_stats && typeof analytics.listening_stats === 'object'
+    const cloudStats = analytics.listening_stats && typeof analytics.listening_stats === 'object'
       ? analytics.listening_stats : {};
+    const localHasMore = Object.entries(trackAnalytics || {}).some(([k, v]) => {
+      if (k.startsWith('__') || !v || typeof v !== 'object') return false;
+      const cv = cloudStats[k] || {};
+      return (Number(v.playCount) || 0) > (Number(cv.playCount) || 0) ||
+        (Number(v.totalSeconds) || 0) > (Number(cv.totalSeconds) || 0);
+    });
+    trackAnalytics = mergeTrackAnalyticsMaps(trackAnalytics, cloudStats);
+    if (Array.isArray(data.playlists)) {
+      customPlaylists = applyDesktopPlaylistMetaToList(data.playlists, trackAnalytics);
+      writeAccountJson('sunify_custom_playlists', customPlaylists);
+      renderLibraryItems();
+    } else {
+      customPlaylists = applyDesktopPlaylistMetaToList(customPlaylists, trackAnalytics);
+    }
     applyListenCountMigration();
     recentHistory = Object.values(trackAnalytics)
       .filter((entry) => entry && entry.title)
@@ -7098,6 +7630,7 @@ async function pullFromCloud() {
     renderNowPlayingDualGrid();
     renderListeningStats();
     updateLikeButtonUI();
+    if (localHasMore) scheduleAccountCloudSync(1200);
     return true;
   } catch (err) {
     console.warn('Bulut çekme hatası:', err.message);
@@ -7106,6 +7639,17 @@ async function pullFromCloud() {
     accountCloudSyncPaused = Math.max(0, accountCloudSyncPaused - 1);
   }
 }
+
+let desktopAutoPullAt = 0;
+const maybeDesktopAutoPull = () => {
+  if (!currentAuthSession?.access_token) return;
+  if (document.visibilityState !== 'visible') return;
+  if (Date.now() - desktopAutoPullAt < 20_000) return;
+  desktopAutoPullAt = Date.now();
+  void pullFromCloud();
+};
+window.addEventListener('focus', maybeDesktopAutoPull);
+document.addEventListener('visibilitychange', maybeDesktopAutoPull);
 
 // Başlat
 initAccountSystem();
@@ -7172,167 +7716,110 @@ initAccountSystem();
   audio.addEventListener('loadedmetadata', syncWindowsMediaSession);
   audio.addEventListener('ratechange', syncWindowsMediaSession);
 
-  // 2. Oynatma hızı (0.85x - 1.25x)
-  let currentPlaybackSpeed = Number(localStorage.getItem('sunify_playback_speed')) || 1;
+  // 2. Oynatma hızı (0.85x - 1.25x) — SunifyAudioFX ile senkron
   function applyPlaybackSpeed(speed) {
     const safeSpeed = [0.85, 1, 1.15, 1.25].includes(Number(speed)) ? Number(speed) : 1;
-    currentPlaybackSpeed = safeSpeed;
     localStorage.setItem('sunify_playback_speed', String(safeSpeed));
-    audio.defaultPlaybackRate = safeSpeed;
-    audio.playbackRate = safeSpeed;
+    window.SunifyAudioFX?.setSpeedPitch(safeSpeed, window.SunifyAudioFX.getState().preservesPitch);
     document.querySelectorAll('#settingPlaybackSpeed .pill-btn').forEach((btn) => {
       btn.classList.toggle('active', Number(btn.dataset.val) === safeSpeed);
     });
   }
-  applyPlaybackSpeed(currentPlaybackSpeed);
   audio.addEventListener('loadedmetadata', () => {
-    audio.playbackRate = currentPlaybackSpeed;
+    window.SunifyAudioFX?.reapplyToAudio();
   });
   document.querySelectorAll('#settingPlaybackSpeed .pill-btn').forEach((btn) => {
     btn.addEventListener('click', () => applyPlaybackSpeed(Number(btn.dataset.val)));
   });
 
-  // 3. Ses Seviyesi Dengeleme (DynamicsCompressorNode ile Loudness Normalization)
-  let loudnessCompressor = null;
-  let normalizationEnabled = localStorage.getItem('sunify_audio_normalize') === 'true';
+  // 3. Ses Seviyesi Dengeleme (SunifyAudioFX DynamicsCompressorNode)
   const normalizeToggle = document.getElementById('settingAudioNormalize');
+  let normalizationEnabled = window.SunifyAudioFX ? window.SunifyAudioFX.getState().normalization : (localStorage.getItem('sunify_audio_normalize') === 'true');
   if (normalizeToggle) normalizeToggle.checked = normalizationEnabled;
 
   function applyLoudnessNormalization(enabled) {
     normalizationEnabled = Boolean(enabled);
     localStorage.setItem('sunify_audio_normalize', String(normalizationEnabled));
     if (normalizeToggle) normalizeToggle.checked = normalizationEnabled;
-    if (!normalizationEnabled && !equalizerFilters.length) return;
-    try {
-      initializeAudioEqualizer();
-      const lastFilter = equalizerFilters[equalizerFilters.length - 1];
-      if (!lastFilter || !audioContext) return;
-      if (!loudnessCompressor) {
-        loudnessCompressor = audioContext.createDynamicsCompressor();
-        loudnessCompressor.threshold.value = -24;
-        loudnessCompressor.knee.value = 30;
-        loudnessCompressor.ratio.value = 6;
-        loudnessCompressor.attack.value = 0.005;
-        loudnessCompressor.release.value = 0.25;
-      }
-      try { lastFilter.disconnect(); } catch {}
-      try { loudnessCompressor.disconnect(); } catch {}
-      if (normalizationEnabled) {
-        lastFilter.connect(loudnessCompressor);
-        loudnessCompressor.connect(audioContext.destination);
-      } else {
-        lastFilter.connect(audioContext.destination);
-      }
-    } catch (err) {
-      console.warn('Ses dengeleme etkinleştirilemedi:', err.message);
+    if (window.SunifyAudioFX) {
+      window.SunifyAudioFX.setNormalization(normalizationEnabled);
+      const chk = document.getElementById('deskFxNormChk');
+      if (chk) chk.checked = normalizationEnabled;
     }
   }
-  if (normalizationEnabled) applyLoudnessNormalization(true);
   normalizeToggle?.addEventListener('change', (e) => applyLoudnessNormalization(e.target.checked));
 
   // 4. Yumuşak Geçiş (Crossfade)
-  let crossfadeSeconds = Number(localStorage.getItem('sunify_crossfade_seconds')) || 0;
-  let crossfadeActive = false;
-  let preFadeVolume = null;
+  let crossfadeSeconds = window.SunifyAudioFX ? window.SunifyAudioFX.getState().crossfadeSeconds : (Number(localStorage.getItem('sunify_crossfade_seconds')) || 0);
 
   function setCrossfadeSeconds(sec) {
-    const safeSec = [0, 3, 5, 8].includes(Number(sec)) ? Number(sec) : 0;
+    const safeSec = Math.max(0, Math.min(10, Number(sec) || 0));
     crossfadeSeconds = safeSec;
     localStorage.setItem('sunify_crossfade_seconds', String(safeSec));
+    window.SunifyAudioFX?.setCrossfade(safeSec);
     document.querySelectorAll('#settingCrossfadeSeconds .pill-btn').forEach((btn) => {
       btn.classList.toggle('active', Number(btn.dataset.val) === safeSec);
     });
+    const cfRange = document.getElementById('deskFxCrossfadeRange');
+    const cfOut = document.getElementById('deskFxCrossfadeOut');
+    if (cfRange) cfRange.value = String(safeSec);
+    if (cfOut) cfOut.textContent = `${safeSec} sn`;
   }
   setCrossfadeSeconds(crossfadeSeconds);
   document.querySelectorAll('#settingCrossfadeSeconds .pill-btn').forEach((btn) => {
     btn.addEventListener('click', () => setCrossfadeSeconds(Number(btn.dataset.val)));
   });
 
-  // 5. Uyku Zamanlayıcısı (15/30/60 dk veya Şarkı sonu)
-  let sleepTimerMode = '0';
-  let sleepTimerDeadline = 0;
-  let sleepTimerInterval = null;
+  // 5. Uyku Zamanlayıcısı (SunifyAudioFX ile birleşik)
   const sleepStatusEl = document.getElementById('sleepTimerStatusText');
 
-  function updateSleepTimerStatus() {
-    if (!sleepStatusEl) return;
-    if (sleepTimerMode === '0') {
-      sleepStatusEl.textContent = 'Belirlenen süre sonunda müziği otomatik olarak durdurur.';
-    } else if (sleepTimerMode === 'end') {
-      sleepStatusEl.textContent = 'Etkin: Çalan şarkı bittiğinde müzik otomatik durdurulacak.';
-    } else if (sleepTimerDeadline > Date.now()) {
-      const remainingSec = Math.max(0, Math.ceil((sleepTimerDeadline - Date.now()) / 1000));
-      const mins = Math.floor(remainingSec / 60);
-      const secs = remainingSec % 60;
-      sleepStatusEl.textContent = `Etkin: ${mins}:${String(secs).padStart(2, '0')} sonra müzik durdurulacak.`;
+  function updateSleepTimerStatus(remSec = 0, mode = null) {
+    const stText = document.getElementById('deskSleepStatus');
+    const moonBtn = document.getElementById('sleepTimerBtn');
+    if (!mode) {
+      if (sleepStatusEl) sleepStatusEl.textContent = 'Belirlenen süre sonunda müziği otomatik olarak durdurur.';
+      if (stText) stText.textContent = 'Zamanlayıcı kapalı.';
+      if (moonBtn) moonBtn.classList.remove('sfx-connect-active');
+      return;
+    }
+    if (moonBtn) moonBtn.classList.add('sfx-connect-active');
+    if (mode === 'end_of_track' || mode === 'end') {
+      const msg = 'Etkin: Çalan şarkı bittiğinde müzik durdurulacak.';
+      if (sleepStatusEl) sleepStatusEl.textContent = msg;
+      if (stText) stText.textContent = msg;
+    } else {
+      const mins = Math.floor(remSec / 60);
+      const secs = remSec % 60;
+      const msg = `Etkin: ${mins}:${String(secs).padStart(2, '0')} sonra durdurulacak.`;
+      if (sleepStatusEl) sleepStatusEl.textContent = msg;
+      if (stText) stText.textContent = msg;
     }
   }
 
   function setSleepTimer(mode) {
-    sleepTimerMode = String(mode || '0');
-    if (sleepTimerInterval) {
-      clearInterval(sleepTimerInterval);
-      sleepTimerInterval = null;
-    }
+    const raw = String(mode || '0');
     document.querySelectorAll('#settingSleepTimer .pill-btn').forEach((btn) => {
-      btn.classList.toggle('active', btn.dataset.val === sleepTimerMode);
+      btn.classList.toggle('active', btn.dataset.val === raw);
     });
-    if (sleepTimerMode === '0' || sleepTimerMode === 'end') {
-      sleepTimerDeadline = 0;
-      updateSleepTimerStatus();
+    if (raw === '0' || raw === 'cancel') {
+      window.SunifyAudioFX?.cancelSleepTimer();
+      updateSleepTimerStatus(0, null);
       return;
     }
-    const minutes = Number(sleepTimerMode) || 0;
-    sleepTimerDeadline = Date.now() + minutes * 60 * 1000;
-    updateSleepTimerStatus();
-    sleepTimerInterval = setInterval(() => {
-      if (Date.now() >= sleepTimerDeadline) {
-        setSleepTimer('0');
-        if (!audio.paused) audio.pause();
-        showAppNotification('Uyku zamanlayıcısı', 'Süre doldu, müzik duraklatıldı.');
-      } else {
-        updateSleepTimerStatus();
-      }
-    }, 1000);
+    const fxMode = raw === 'end' || raw === 'end_of_track' ? 'end_of_track' : Number(raw);
+    window.SunifyAudioFX?.startSleepTimer(fxMode, {
+      onTick: (rem, activeMode) => updateSleepTimerStatus(rem, activeMode),
+      onComplete: () => {
+        isPlaying = false;
+        updatePlayPauseIcons(false);
+        updateSleepTimerStatus(0, null);
+        showAppNotification('Uyku zamanlayıcısı', 'Müzik otomatik durduruldu.');
+      },
+    });
   }
 
   document.querySelectorAll('#settingSleepTimer .pill-btn').forEach((btn) => {
     btn.addEventListener('click', () => setSleepTimer(btn.dataset.val));
-  });
-
-  // Crossfade & Şarkı sonu uyku zamanlayıcısı takibi
-  audio.addEventListener('timeupdate', () => {
-    if (!currentTrack || !isPlaying || document.body.classList.contains('is-seeking') || pendingSeekTarget !== null) return;
-    const duration = Number(audio.duration) || Number(currentTrack.duration) || 0;
-    const current = Number(audio.currentTime) || 0;
-    if (!(duration > 15)) return;
-    const remaining = duration - current;
-
-    if (sleepTimerMode === 'end' && remaining <= 0.35) {
-      setSleepTimer('0');
-      audio.pause();
-      showAppNotification('Uyku zamanlayıcısı', 'Şarkı tamamlandı, oynatma durduruldu.');
-      return;
-    }
-
-    if (crossfadeSeconds > 0 && repeatMode !== 'one' && sleepTimerMode !== 'end' && remaining <= crossfadeSeconds && remaining > 0.15) {
-      if (!crossfadeActive) {
-        crossfadeActive = true;
-        preFadeVolume = Number(localStorage.getItem('sunify_volume')) || audio.volume || 0.8;
-      }
-      const ratio = Math.max(0.05, Math.min(1, remaining / crossfadeSeconds));
-      audio.volume = Math.max(0, Math.min(1, (preFadeVolume || 0.8) * ratio));
-    } else if (crossfadeActive && remaining > crossfadeSeconds + 1) {
-      crossfadeActive = false;
-      if (preFadeVolume !== null) audio.volume = preFadeVolume;
-    }
-  });
-
-  audio.addEventListener('emptied', () => {
-    if (crossfadeActive && preFadeVolume !== null) {
-      audio.volume = preFadeVolume;
-    }
-    crossfadeActive = false;
   });
 
   // 6. Kapatınca sistem tepsisine küçült ayarı
@@ -7722,9 +8209,9 @@ initAccountSystem();
         likedTracks.push(track);
         showAppNotification('Beğenilenler', `“${track.title}” beğenilen şarkılara eklendi.`);
       }
-      const likedPl = INITIAL_LIBRARY_ITEMS.find((i) => i.id === 'lib_1');
+      const likedPl = INITIAL_LIBRARY_ITEMS.find((i) => i.id === 'lib_liked');
       if (likedPl) likedPl.tracks = likedTracks;
-      writeAccountJson('sunify_liked_tracks', likedTracks);
+      writeAccountJson('sunify_liked', likedTracks);
       updateLikeButtonUI();
       renderLibraryItems();
     });
@@ -7821,4 +8308,78 @@ initAccountSystem();
   document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape' && trackContextMenuEl) closeTrackContextMenu();
   });
+
+  window.SunifyDesktopHost = {
+    audio,
+    API_BASE,
+    getState: () => ({
+      track: currentTrack,
+      isPlaying: !audio.paused && Boolean(currentTrack),
+      currentTime: Number(audio.currentTime) || 0,
+      duration: Number(audio.duration) || Number(currentTrack?.duration) || 0,
+      volume: Number(audio.volume) || 0.8,
+      playlist: currentPlaylist,
+      queueIndex: currentIndex,
+    }),
+    playTrackAt: (track, startAtSec = 0, autoPlay = true) => {
+      if (!track) return;
+      void playSelectedTrack(track, [track], 0, { startAtSec, autoPlay });
+    },
+    togglePlay: () => playPauseBtn?.click(),
+    play: () => {
+      if (currentTrack && audio.paused) playPauseBtn?.click();
+    },
+    pause: () => {
+      if (!audio.paused) playPauseBtn?.click();
+    },
+    playNext: () => nextBtn?.click(),
+    playPrev: () => prevBtn?.click(),
+    seekTo: (sec) => seekAudioTo(sec),
+    setVolume: (vol) => window.sunifySetVolume?.(vol),
+    addToQueue: (track) => {
+      if (!track) return;
+      currentPlaylist.push(track);
+      renderQueueDrawer();
+    },
+    getStats: () => trackAnalytics,
+    saveStats: () => {
+      syncDesktopPlaylistMetaIntoStats();
+      writeAccountJson('sunify_track_analytics', trackAnalytics);
+      renderListeningStats();
+    },
+    refreshHeatmap: () => window.SunifyDesktopAddons?.refreshHeatmap(),
+    getActivePlaylist: () => activePlaylistData,
+    updatePlaylistMeta: (id, { name, description, cover }) => {
+      const target = customPlaylists.find((p) => p.id === id);
+      if (!target) return false;
+      target.name = name;
+      target.description = description;
+      target.cover = cover;
+      if (activePlaylistData && activePlaylistData.id === id) {
+        activePlaylistData.name = name;
+        activePlaylistData.description = description;
+        activePlaylistData.cover = cover;
+        plHeroTitle.textContent = name;
+        const descEl = document.getElementById('plHeroDescription');
+        if (descEl) {
+          descEl.textContent = description;
+          descEl.hidden = !description;
+        }
+        plHeroImg.src = cover || activePlaylistData.tracks?.[0]?.thumbnail || PLACEHOLDER_COVER;
+      }
+      syncDesktopPlaylistMetaIntoStats();
+      writeAccountJson('sunify_custom_playlists', customPlaylists);
+      writeAccountJson('sunify_track_analytics', trackAnalytics);
+      renderLibraryItems();
+      return true;
+    },
+    getCurrentUser: () => currentAuthSession?.user || null,
+    getCoverRgb: () => document.documentElement.style.getPropertyValue('--cover-rgb').trim() || '181, 122, 255',
+    showToast: (title, msg, isErr = false) => showAppNotification(title, msg, isErr),
+    initializeAudioEqualizer,
+    applyEqualizerGains,
+    setSleepTimer,
+    setCrossfadeSeconds,
+    applyLoudnessNormalization,
+  };
 })();

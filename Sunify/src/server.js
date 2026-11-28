@@ -262,7 +262,7 @@ app.use((req, res, next) => {
   if (req.method === 'OPTIONS') return res.sendStatus(204);
   next();
 });
-app.use(express.json({ limit: '2mb' }));
+app.use(express.json({ limit: '50mb' }));
 app.use('/api', (req, res, next) => {
   const key = `${req.ip}:${req.path}`;
   const now = Date.now();
@@ -1142,6 +1142,150 @@ app.get('/api/lyrics', async (req, res) => {
   } finally {
     res.off('close', abortForClosedClient);
   }
+});
+
+const sponsorBlockCache = new Map();
+function roundLyricOffset(val) {
+  return Math.round((Number(val) || 0) * 10) / 10;
+}
+
+async function fetchSponsorBlockSegments(videoId) {
+  if (!/^[A-Za-z0-9_-]{11}$/.test(String(videoId || ''))) return [];
+  if (sponsorBlockCache.has(videoId)) return sponsorBlockCache.get(videoId);
+  let segments = [];
+  try {
+    const resp = await axios.get('https://sponsor.ajay.app/api/skipSegments', {
+      params: {
+        videoID: videoId,
+        categories: JSON.stringify(['music_offtopic', 'intro', 'outro']),
+      },
+      timeout: 2500,
+      validateStatus: (s) => s === 200 || s === 404,
+      headers: { 'User-Agent': 'Sunify/1.2.1' },
+    });
+    if (resp.status === 200 && Array.isArray(resp.data)) {
+      segments = resp.data;
+    }
+  } catch {}
+  sponsorBlockCache.set(videoId, segments);
+  if (sponsorBlockCache.size > 300) {
+    sponsorBlockCache.delete(sponsorBlockCache.keys().next().value);
+  }
+  return segments;
+}
+
+// Otomatik Söz Senkron Gecikmesi Hesaplayıcı (SponsorBlock + Ses Girişi + Süre Hizalama)
+app.get('/api/lyrics-sync-offset', async (req, res) => {
+  const videoId = String(req.query.videoId || '').trim();
+  const actualDuration = Number(req.query.actualDuration) || 0;
+  const lyricsDuration = Number(req.query.lyricsDuration) || 0;
+  const firstLyricTime = Number(req.query.firstLyricTime);
+  const lastLyricTime = Number(req.query.lastLyricTime) || 0;
+  const audioOnsetSec = Number(req.query.audioOnsetSec);
+
+  const safeFirstLyric = Number.isFinite(firstLyricTime) ? firstLyricTime : -1;
+  const safeOnset = Number.isFinite(audioOnsetSec) ? audioOnsetSec : -1;
+
+  let outroSec = 0;
+  let introEnd = 0;
+
+  if (/^[A-Za-z0-9_-]{11}$/.test(videoId)) {
+    const segments = await fetchSponsorBlockSegments(videoId);
+    for (const seg of segments) {
+      const cat = String(seg?.category || '');
+      const range = Array.isArray(seg?.segment) ? seg.segment : null;
+      if (!range || range.length < 2) continue;
+      const segStart = Number(range[0]) || 0;
+      const segEnd = Number(range[1]) || 0;
+      const segLen = Math.max(0, segEnd - segStart);
+      if ((cat === 'music_offtopic' || cat === 'intro')
+        && segStart <= 2.5
+        && segEnd >= 1.0
+        && segEnd <= 60.0
+        && (!actualDuration || segEnd < actualDuration * 0.45)) {
+        introEnd = Math.max(introEnd, segEnd);
+      } else if ((cat === 'music_offtopic' || cat === 'outro')
+        && ((actualDuration > 0 && segStart >= actualDuration * 0.65) || segStart > 30)) {
+        outroSec += segLen;
+      }
+    }
+  }
+
+  outroSec = roundLyricOffset(outroSec);
+  if (introEnd >= 1.0) {
+    const shift = roundLyricOffset(introEnd);
+    return res.json({
+      offsetSec: shift,
+      source: 'sponsorblock',
+      confidence: 'high',
+      reason: `Video girişi algılandı (+${shift.toFixed(1)}s)`,
+      outroSec,
+    });
+  }
+
+  const durDelta = (actualDuration > 15 && lyricsDuration > 15) ? (actualDuration - lyricsDuration) : 0;
+  const netDelta = durDelta - outroSec;
+
+  if (safeOnset >= 1.0 && safeOnset <= 45) {
+    if (safeFirstLyric >= 0 && safeFirstLyric < safeOnset - 0.6) {
+      if (netDelta >= 1.2 && Math.abs(safeOnset - netDelta) <= 4.0) {
+        const shift = roundLyricOffset(safeOnset);
+        return res.json({
+          offsetSec: shift,
+          source: 'audio_onset',
+          confidence: 'high',
+          reason: `Sessiz giriş algılandı (+${shift.toFixed(1)}s)`,
+          outroSec,
+        });
+      }
+      if (safeOnset >= 1.8 && safeFirstLyric < 1.2) {
+        const shift = roundLyricOffset(safeOnset - 0.4);
+        return res.json({
+          offsetSec: shift,
+          source: 'audio_onset',
+          confidence: 'medium',
+          reason: `Giriş boşluğu telafi edildi (+${shift.toFixed(1)}s)`,
+          outroSec,
+        });
+      }
+    }
+  }
+
+  if (outroSec >= 2.0 && netDelta > -1.5 && netDelta < 1.5) {
+    return res.json({
+      offsetSec: 0,
+      source: 'outro_only',
+      confidence: 'high',
+      reason: 'Fark şarkı sonunda (outro), sözler senkron',
+      outroSec,
+    });
+  }
+
+  if (netDelta <= -1.8 && netDelta >= -35) {
+    const runsPastEnd = lastLyricTime > 0 && actualDuration > 15 && lastLyricTime > actualDuration - 1.5;
+    const largeEarlyGap = Math.abs(netDelta) >= 3.0 && safeFirstLyric > Math.abs(netDelta) + 0.5;
+    if (runsPastEnd || largeEarlyGap) {
+      const maxAdvance = Math.max(0, safeFirstLyric >= 0 ? safeFirstLyric - 0.4 : 35);
+      const shift = roundLyricOffset(Math.max(-35, Math.max(-maxAdvance, netDelta)));
+      if (shift <= -1.0) {
+        return res.json({
+          offsetSec: shift,
+          source: 'duration_trim',
+          confidence: 'medium',
+          reason: `Kısa/radyo sürümü algılandı (${shift.toFixed(1)}s)`,
+          outroSec,
+        });
+      }
+    }
+  }
+
+  return res.json({
+    offsetSec: 0,
+    source: 'none',
+    confidence: 'low',
+    reason: 'Sözler standart zamanlamada',
+    outroSec,
+  });
 });
 
 // Şarkı Kapak Resmi Bulucu (iTunes / Apple Music 600x600 HD + YouTube Music Fallback)
@@ -2074,16 +2218,217 @@ app.post('/api/sync/push', async (req, res) => {
     const userSupabase = getSupabaseForToken(token);
     if (!userSupabase) return res.status(400).json({ error: 'Supabase kullanıcı oturumu oluşturulamadı.' });
 
-    const { error: syncError } = await userSupabase.rpc('sync_sunify_account_data', {
-      p_playlists: playlists,
-      p_liked_tracks: likedTracks,
-      p_listening_stats: listeningStats,
+    const compactHttpUrl = (u) => {
+      const s = String(u || '').trim();
+      return /^https?:\/\//i.test(s) ? s.slice(0, 1000) : '';
+    };
+    const compactCoverUrl = (u) => {
+      const s = String(u || '').trim();
+      if (/^https?:\/\//i.test(s)) return s.slice(0, 1000);
+      if (/^data:image\/(?:jpeg|jpg|png|webp);base64,/i.test(s) && s.length <= 48000) return s;
+      return '';
+    };
+    const compactTrack = (t) => (t && typeof t === 'object' ? {
+      id: String(t.id || '').slice(0, 200),
+      title: String(t.title || '').trim().slice(0, 300),
+      artist: String(t.artist || '').trim().slice(0, 300),
+      thumbnail: compactHttpUrl(t.thumbnail),
+      duration: Number(t.duration) || 0,
+      query: String(t.query || `${t.artist || ''} ${t.title || ''}`.trim()).slice(0, 400),
+    } : null);
+    const sanitizedPlaylists = playlists.map((pl) => {
+      const trimmedName = String(pl.name || '').trim().slice(0, 200) || 'Çalma Listesi';
+      const parsedDate = pl.created_at ? new Date(pl.created_at) : null;
+      const validCreatedAt = parsedDate && !Number.isNaN(parsedDate.getTime()) ? parsedDate.toISOString() : undefined;
+      return {
+        id: pl.id ? String(pl.id) : undefined,
+        name: trimmedName,
+        cover: compactHttpUrl(pl.cover || pl.cover_url),
+        tracks: (Array.isArray(pl.tracks) ? pl.tracks : []).map(compactTrack).filter(Boolean),
+        ...(validCreatedAt ? { created_at: validCreatedAt } : {}),
+      };
     });
-    if (syncError) throw syncError;
+    const sanitizedLiked = likedTracks.map(compactTrack).filter(Boolean);
+    const sanitizedStats = {};
+    for (const [k, v] of Object.entries(listeningStats)) {
+      if (!v || typeof v !== 'object' || Array.isArray(v)) continue;
+      if (k === '__dailyLog') {
+        const cleanLog = {};
+        Object.entries(v)
+          .filter(([dk]) => /^\d{4}-\d{2}-\d{2}$/.test(dk))
+          .sort(([a], [b]) => b.localeCompare(a))
+          .slice(0, 90)
+          .forEach(([dk, sec]) => {
+            const val = Math.max(0, Math.floor(Number(sec) || 0));
+            if (val > 0) cleanLog[dk] = val;
+          });
+        sanitizedStats.__dailyLog = cleanLog;
+        continue;
+      }
+      if (k === '__meta') {
+        sanitizedStats.__meta = {
+          dailyGoalMinutes: Math.max(10, Math.min(300, Number(v.dailyGoalMinutes) || 30)),
+        };
+        continue;
+      }
+      if (k === '__playlistMeta') {
+        const cleanPm = {};
+        Object.entries(v).slice(0, 80).forEach(([pid, meta]) => {
+          if (!meta || typeof meta !== 'object') return;
+          const desc = String(meta.description || '').trim().slice(0, 400);
+          const customCover = compactCoverUrl(meta.customCover);
+          const order = Number.isFinite(Number(meta.order)) ? Number(meta.order) : undefined;
+          cleanPm[String(pid).slice(0, 120)] = {
+            ...(desc ? { description: desc } : {}),
+            ...(customCover ? { customCover } : {}),
+            ...(order !== undefined ? { order } : {}),
+          };
+        });
+        sanitizedStats.__playlistMeta = cleanPm;
+        continue;
+      }
+      sanitizedStats[k] = {
+        id: String(v.id || '').slice(0, 200),
+        title: String(v.title || '').slice(0, 300),
+        artist: String(v.artist || '').slice(0, 300),
+        thumbnail: compactHttpUrl(v.thumbnail),
+        duration: Number(v.duration) || 0,
+        query: String(v.query || '').slice(0, 400),
+        playCount: Number(v.playCount ?? v.count) || 0,
+        totalSeconds: Number(v.totalSeconds) || 0,
+        lastPlayed: String(v.lastPlayed || ''),
+        days: Array.isArray(v.days) ? v.days.slice(-7) : [],
+      };
+    }
+
+    const { error: syncError } = await userSupabase.rpc('sync_sunify_account_data', {
+      p_playlists: sanitizedPlaylists,
+      p_liked_tracks: sanitizedLiked,
+      p_listening_stats: sanitizedStats,
+    });
+    if (syncError) {
+      console.error('Supabase sync_sunify_account_data hatası:', syncError);
+      throw syncError;
+    }
 
     res.json({ success: true, message: 'Bulut senkronizasyonu tamamlandı.' });
   } catch (err) {
     res.status(500).json({ error: err.message });
+  }
+});
+
+const lyricsTranslateCache = new Map();
+
+function isPrivateOrBlockedHost(hostname) {
+  const h = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h || h === 'localhost' || h === '0.0.0.0' || h === '::1' || h.endsWith('.local') || h.endsWith('.internal')) {
+    return true;
+  }
+  if (/^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h) || /^169\.254\./.test(h)) return true;
+  const m172 = /^172\.(\d+)\./.exec(h);
+  if (m172 && Number(m172[1]) >= 16 && Number(m172[1]) <= 31) return true;
+  if (/^(fc|fd|fe80)/i.test(h)) return true;
+  return false;
+}
+
+app.post('/api/translate-lyrics', async (req, res) => {
+  try {
+    const rawLines = Array.isArray(req.body?.lines) ? req.body.lines.slice(0, 180) : [];
+    const targetLang = String(req.body?.targetLang || 'tr').replace(/[^a-zA-Z-]/g, '').slice(0, 10) || 'tr';
+    const cleanLines = rawLines.map((line) => String(line || '').replace(/\r?\n/g, ' ').trim());
+    if (!cleanLines.length) return res.json({ translations: [] });
+
+    const cacheKey = `${targetLang}:${cleanLines.join('\n')}`;
+    if (lyricsTranslateCache.has(cacheKey)) {
+      return res.json({ translations: lyricsTranslateCache.get(cacheKey) });
+    }
+
+    const out = new Array(cleanLines.length).fill('');
+    const nonEmptyIndices = [];
+    cleanLines.forEach((line, idx) => {
+      if (line) nonEmptyIndices.push(idx);
+    });
+
+    for (let cursor = 0; cursor < nonEmptyIndices.length; ) {
+      const batchIndices = [];
+      let charLen = 0;
+      while (cursor < nonEmptyIndices.length && batchIndices.length < 18) {
+        const idx = nonEmptyIndices[cursor];
+        const nextLen = charLen + cleanLines[idx].length + 1;
+        if (batchIndices.length > 0 && nextLen > 1400) break;
+        batchIndices.push(idx);
+        charLen = nextLen;
+        cursor += 1;
+      }
+
+      const query = batchIndices.map((idx) => cleanLines[idx]).join('\n');
+      const gUrl = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(targetLang)}&dt=t&q=${encodeURIComponent(query)}`;
+      let splitLines = [];
+      try {
+        const trRes = await axios.get(gUrl, {
+          timeout: 7000,
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+          },
+        });
+        const segments = Array.isArray(trRes.data?.[0]) ? trRes.data[0] : [];
+        const joined = segments.map((seg) => (Array.isArray(seg) ? String(seg[0] || '') : '')).join('');
+        splitLines = joined.split('\n');
+      } catch {
+        const mmQuery = query.slice(0, 420);
+        const mmRes = await axios.get('https://api.mymemory.translated.net/get', {
+          params: { q: mmQuery, langpair: `en|${targetLang}` },
+          timeout: 7000,
+          headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0' },
+        });
+        const mmText = String(mmRes.data?.responseData?.translatedText || '');
+        splitLines = mmText.split('\n');
+      }
+      batchIndices.forEach((origIdx, bIdx) => {
+        out[origIdx] = String(splitLines[bIdx] || '').trim();
+      });
+    }
+
+    if (lyricsTranslateCache.size > 100) lyricsTranslateCache.clear();
+    lyricsTranslateCache.set(cacheKey, out);
+    return res.json({ translations: out });
+  } catch (err) {
+    return res.status(502).json({ error: err.message || 'Çeviri alınamadı.', translations: [] });
+  }
+});
+
+app.get('/api/image-proxy', async (req, res) => {
+  try {
+    const rawUrl = String(req.query?.url || '').trim();
+    if (!/^https?:\/\//i.test(rawUrl)) {
+      return res.status(400).json({ error: 'Geçersiz görsel bağlantısı.' });
+    }
+    let parsed;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      return res.status(400).json({ error: 'Hatalı URL.' });
+    }
+    if (isPrivateOrBlockedHost(parsed.hostname)) {
+      return res.status(403).json({ error: 'Engellenen adres.' });
+    }
+
+    const upstream = await axios.get(parsed.toString(), {
+      responseType: 'arraybuffer',
+      timeout: 6500,
+      maxContentLength: 5 * 1024 * 1024,
+      headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36' },
+    });
+    const contentType = String(upstream.headers?.['content-type'] || '').toLowerCase();
+    if (!contentType.startsWith('image/')) {
+      return res.status(415).json({ error: 'Yanıt görsel değil.' });
+    }
+    res.set('Access-Control-Allow-Origin', '*');
+    res.set('Content-Type', contentType.split(';')[0]);
+    res.set('Cache-Control', 'public, max-age=3600');
+    return res.send(Buffer.from(upstream.data));
+  } catch {
+    return res.status(502).json({ error: 'Görsel getirilemedi.' });
   }
 });
 

@@ -145,6 +145,7 @@ function formatLrclib(item, requestedDuration) {
     plainLyrics: item.plainLyrics || null,
     source: item.syncedLyrics ? 'LRCLIB (Senkron)' : 'LRCLIB (Düz)',
     durationGap,
+    lyricsDuration: Number(item.duration) || 0,
   };
 }
 
@@ -279,6 +280,7 @@ async function fetchNetease(title, artist, duration, signal) {
     plainLyrics: hasTimestamps ? (rawTlyric || null) : (cleanedLrc || rawTlyric),
     source: hasTimestamps ? 'NetEase (Senkron)' : 'NetEase (Düz)',
     durationGap,
+    lyricsDuration: Number(chosen.duration) || 0,
   };
 }
 
@@ -379,6 +381,7 @@ async function fetchKugou(title, artist, duration, signal) {
           plainLyrics: null,
           source: 'Kugou (Senkron)',
           durationGap,
+          lyricsDuration: Number(song.duration) || 0,
         };
       }
     }

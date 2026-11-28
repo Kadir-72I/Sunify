@@ -7,6 +7,31 @@
   document.documentElement.classList.add('is-mobile');
   document.addEventListener('DOMContentLoaded', () => {
     document.body.classList.add('is-mobile');
+    const capsule = document.querySelector('.player-floating-capsule');
+    const left = capsule?.querySelector('.player-left');
+    const center = capsule?.querySelector('.player-center');
+    const right = capsule?.querySelector('.player-right');
+    if (capsule && left && center && right) {
+      capsule.style.setProperty('display', 'grid', 'important');
+      capsule.style.setProperty('grid-template-columns', 'minmax(0, 1fr) auto auto', 'important');
+      capsule.style.setProperty('align-items', 'center', 'important');
+      capsule.style.setProperty('gap', '8px', 'important');
+      left.style.setProperty('grid-column', '1', 'important');
+      left.style.setProperty('grid-row', '1', 'important');
+      left.style.setProperty('position', 'relative', 'important');
+      left.style.setProperty('min-width', '0', 'important');
+      left.style.setProperty('max-width', 'none', 'important');
+      left.style.setProperty('width', '100%', 'important');
+      center.style.setProperty('grid-column', '2', 'important');
+      center.style.setProperty('grid-row', '1', 'important');
+      center.style.setProperty('position', 'relative', 'important');
+      center.style.setProperty('left', 'auto', 'important');
+      center.style.setProperty('top', 'auto', 'important');
+      center.style.setProperty('transform', 'none', 'important');
+      right.style.setProperty('grid-column', '3', 'important');
+      right.style.setProperty('grid-row', '1', 'important');
+      right.style.setProperty('position', 'relative', 'important');
+    }
   });
 
   if (window.sunifyAPI) return;
