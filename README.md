@@ -11,7 +11,7 @@ Progressive Streaming (~150ms çalma) · Yerel AI Vokal Senkronizasyonu · Yüze
 [![Rodio](https://img.shields.io/badge/Audio-Rodio%200.23%20%2B%2010--Band%20EQ-22c55e?style=flat-square)](https://github.com/RustAudio/rodio)
 [![Earshot AI](https://img.shields.io/badge/AI%20VAD-Earshot%202.0%20(Pure%20Rust)-a78bfa?style=flat-square)](https://github.com/pykeio/earshot)
 [![Windows](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?style=flat-square&logo=windows&logoColor=white)](https://github.com/Kadir-72I/Sunify/releases/latest)
-[![License: MIT](https://img.shields.io/badge/License-MIT-a78bfa?style=flat-square)](Sunify/LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-a78bfa?style=flat-square)](https://opensource.org/licenses/MIT)
 
 [**⬇️ Son Sürümü İndir (`Sunify-Setup-3.0.0.exe`)**](https://github.com/Kadir-72I/Sunify/releases/latest)
 
@@ -81,24 +81,23 @@ Electron / Chromium altyapısı tamamen kaldırılarak **Rust + Iced (`wgpu`) + 
 
 ```text
 Sunify/
-├── Sunify-Iced/                    # Sunify 3.0 (Saf Rust + Iced 0.14 + wgpu)
-│   ├── assets/
-│   │   └── sunify.ico              # Uygulama, görev çubuğu, tepsi ve setup ikonu
-│   ├── installer/
-│   │   └── sunify.iss              # Inno Setup 6 Windows kurulum betiği
-│   ├── src/
-│   │   ├── main.rs                 # Çoklu pencere daemon, durum yönetimi, sayfa geçişleri
-│   │   ├── audio.rs                # Rodio motoru, 10-bant EQ, Earshot AI VAD, ProgressiveStreamReader
-│   │   ├── backend.rs              # InnerTube, çoklu söz sağlayıcıları, Supabase RPC, disk önbellekleri
-│   │   ├── models.rs               # Veri modelleri, LRC / YRC / TTML ayrıştırıcı
-│   │   ├── tray.rs                 # Windows Sistem Tepsisi (tray-icon)
-│   │   ├── discord_rpc.rs          # Discord IPC & sunify:// derin bağlantı dinleyicisi
-│   │   ├── colors.rs & theme.rs    # Dinamik kapak paleti & Liquid Glass tema
-│   │   ├── components/             # ambient_bg, cover, mini_player, player_bar, sidebar, volume_popover
-│   │   └── views/                  # home, library, playlist, artist, lyrics, search_modal
-│   ├── build.rs                    # Windows kaynak/ikon gömme (windres)
-│   └── Cargo.toml
-└── Sunify/                         # Eski Electron v2 arşivi
+└── Sunify-Iced/                    # Sunify 3.0 (Saf Rust + Iced 0.14 + wgpu)
+    ├── assets/
+    │   └── sunify.ico              # Uygulama, görev çubuğu, tepsi ve setup ikonu
+    ├── installer/
+    │   └── sunify.iss              # Inno Setup 6 Windows kurulum betiği
+    ├── src/
+    │   ├── main.rs                 # Çoklu pencere daemon, durum yönetimi, sayfa geçişleri
+    │   ├── audio.rs                # Rodio motoru, 10-bant EQ, Earshot AI VAD, ProgressiveStreamReader
+    │   ├── backend.rs              # InnerTube, çoklu söz sağlayıcıları, Supabase RPC, disk önbellekleri
+    │   ├── models.rs               # Veri modelleri, LRC / YRC / TTML ayrıştırıcı
+    │   ├── tray.rs                 # Windows Sistem Tepsisi (tray-icon)
+    │   ├── discord_rpc.rs          # Discord IPC & sunify:// derin bağlantı dinleyicisi
+    │   ├── colors.rs & theme.rs    # Dinamik kapak paleti & Liquid Glass tema
+    │   ├── components/             # ambient_bg, cover, mini_player, player_bar, sidebar, volume_popover
+    │   └── views/                  # home, library, playlist, artist, lyrics, search_modal
+    ├── build.rs                    # Windows kaynak/ikon gömme (windres)
+    └── Cargo.toml
 ```
 
 ---
