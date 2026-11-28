@@ -1,152 +1,136 @@
 ﻿<div align="center">
 
-# ☀️ Sunify
+# ☀️ Sunify 3.0
 
-**Modern, hafif ve sıvı cam (*Liquid Glass*) tasarımlı masaüstü müzik çalar**
+**Saf Rust ile sıfırdan yazılmış, ultra hafif, Apple Music tarzı senkronize şarkı sözlü masaüstü müzik çalar**
 
-Hece hece senkronize şarkı sözleri · Akıllı öneri motoru · Discord Rich Presence · Masaüstü Mini Oynatıcı
+Progressive Streaming (~150ms çalma) · Yerel AI Vokal Senkronizasyonu · Yüzen Mini Oynatıcı · Sistem Tepsisi · Discord Rich Presence
 
-[![Electron](https://img.shields.io/badge/Electron-45.x-47848F?style=flat-square&logo=electron&logoColor=white)](https://www.electronjs.org/)
-[![Node.js](https://img.shields.io/badge/Node.js-20+-339933?style=flat-square&logo=node.js&logoColor=white)](https://nodejs.org/)
+[![Rust](https://img.shields.io/badge/Rust-2024%20Edition-orange?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![Iced](https://img.shields.io/badge/UI-Iced%200.14%20%2F%20wgpu-60a5fa?style=flat-square)](https://iced.rs/)
+[![Rodio](https://img.shields.io/badge/Audio-Rodio%200.23%20%2B%2010--Band%20EQ-22c55e?style=flat-square)](https://github.com/RustAudio/rodio)
+[![Earshot AI](https://img.shields.io/badge/AI%20VAD-Earshot%202.0%20(Pure%20Rust)-a78bfa?style=flat-square)](https://github.com/pykeio/earshot)
+[![Windows](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?style=flat-square&logo=windows&logoColor=white)](https://github.com/Kadir-72I/Sunify/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-a78bfa?style=flat-square)](Sunify/LICENSE)
+
+[**⬇️ Son Sürümü İndir (`Sunify-Setup-3.0.0.exe`)**](https://github.com/Kadir-72I/Sunify/releases/latest)
 
 </div>
 
 ---
 
-## 📸 Uygulamadan Görüntüler
+## ⚡ Neden Sunify 3.0 (Saf Rust)?
 
-### 🏠 Ana Sayfa & Günlük Mixler
-Albüm kapağına göre dinamik değişen sıvı cam arayüzü, kişiselleştirilmiş **Günlük Mixler**, **Kaldığın Yerden Devam Et**, mod sekmeli **Sana Önerilenler** (*Tümü, Keşif, Enerjik, Chill*) ve tek tıkla **Öneri Radyosu**.
+Electron / Chromium altyapısı tamamen kaldırılarak **Rust + Iced (`wgpu`) + Rodio** üzerine sıfırdan inşa edildi:
 
-![Sunify Ana Sayfa](Sunify/docs/screenshots/sunify-home.png)
-
----
-
-### 🎤 Hece Hece Senkronize Şarkı Sözleri & Odak Modu
-LRCLIB, Kugou, NetEase ve Genius destekli çok kaynaklı söz motoru; kelime/hece bazlı parlama, zaman gecikmesi ayarı, **Odak / Sinema Modu (`C`)** ve sağ tıkla söz satırı kopyalama.
-
-![Sunify Şarkı Sözleri](Sunify/docs/screenshots/sunify-lyrics.png)
-
----
-
-### 📊 Kişisel Dinleme Özeti & Ayarlar
-Atlanmadan sonuna kadar dinlenen parçaları ölçen kişisel dinleme özeti (*Sunify Wrapped*), tema vurgu renkleri, 5 bantlı ekolayzır, ses dengeleme, masaüstü mini katman ve önbellek yönetimi.
-
-<table>
-  <tr>
-    <td width="50%">
-      <img src="Sunify/docs/screenshots/sunify-wrapped.png" alt="Sunify Dinleme Özeti" />
-      <p align="center"><sub><b>Sunify Dinleme Özeti</b></sub></p>
-    </td>
-    <td width="50%">
-      <img src="Sunify/docs/screenshots/sunify-settings.png" alt="Sunify Ayarlar" />
-      <p align="center"><sub><b>Görünüm, Vurgu Renkleri & Ayarlar</b></sub></p>
-    </td>
-  </tr>
-</table>
-
----
-
-### 🔐 Hesap & Bulut Eşitleme
-Supabase destekli hesap yönetimi ve yerel misafir modu ile çalma listeleri, beğeniler ve dinleme istatistiklerini cihazlar arasında eşitleme.
-
-![Sunify Giriş Ekranı](Sunify/docs/screenshots/sunify-auth.png)
+- **~7.7 MB Kurulum Paketi / ~18.7 MB Taşınabilir `.exe`** — Chromium yok, Node.js yok, harici DLL yok.
+- **Anında Açılış & Sıfır Boşta Yük:** Ana sayfa, Daily Mix'ler ve kapaklar yerel disk önbelleğinden anında yüklenir; pencere alta alındığında veya sistem tepsisine kapatıldığında **ana arayüz render'ı durdurulur (0 GPU)**.
+- **~150–250ms'de Şarkı Başlangıcı:** Şarkının tamamının inmesini beklemeden ilk 256 KB geldiği anda çalmaya başlar.
 
 ---
 
 ## ✨ Öne Çıkan Özellikler
 
-- **Sıvı Cam (*Liquid Glass*) Arayüzü:** Çalan albüm kapağına göre otomatik renk uyumu veya **Gece Moru, Zümrüt, Altın, Okyanus, Kızıl** sabit vurgu temaları; **Düşük Kaynak Modu** ile GPU/RAM tasarrufu.
-- **Gelişmiş Şarkı Öneri Motoru:**
-  - Tam dinleme süresi, tazelik, beğeni ve ilk 18 saniyede erken atlama (*skip*) sinyallerini işleyen çok katmanlı puanlama.
-  - **Tümü · Keşif · Enerjik · Chill** modları, ortak kesişim (*co-occurrence*) bonusu ve *"Neden Önerildi?"* rozetleri.
-  - **Günlük Mixler:** *En Çok Dinlediklerin*, *Sana Benzer Şarkılar*, *Bugün En Çok Dinlenenler*, *Favori Sanatçıların* ve *Yeni Keşifler*.
-- **Çok Kaynaklı Senkronize Şarkı Sözleri:** LRCLIB, Kugou, NetEase, Genius ve Türkçe söz kaynakları arasında otomatik seçim, hece/kelime takibi ve `±0.1s` gecikme ayarı.
-- **Zengin Masaüstü Deneyimi:**
-  - **Yüzen Mini Oynatıcı Katmanı** (`Alt + Shift + O`): Küçük/Orta/Büyük boyut, opaklık ve ses kontrolü.
-  - **Windows Medya Tuşları, Görev Çubuğu Kontrolleri & Sistem Tepsisi (Tray):** Kapatıldığında arka planda çalmaya devam etme.
-  - **Özel Cam Sağ Tık Menüsü:** Şimdi çal, sıradaki olarak çal, beğen, listeye ekle, indir, sanatçıya git, bağlantı kopyala.
-  - **Çalma Listesinde Sürükle-Bırak Sıralama**, **5 Bantlı Ekolayzır**, **Crossfade (0–8 sn)**, **Oynatma Hızı (0.85x–1.25x)**, **Loudness Normalization** ve **Uyku Zamanlayıcısı**.
-- **Discord Rich Presence (RPC):** Albüm kapağı, ilerleme zaman çizelgesi, duraklatma göstergesi ve **"🎵 Sunify'da Dinle"** / **"✨ Sunify'ı İndir"** butonları.
-- **Akıllı Depolama & Düşük Kaynak Kullanımı:** Otomatik ses önbelleği temizliği (`512 MB` varsayılan sınır, 2 gün TTL), çevrimdışı yerel indirmeler ve pencere simge durumundayken otomatik bellek boşaltma.
+### 🚀 Ultra Hızlı Ses Motoru & Progressive Streaming
+- **Progressive Streaming (`ProgressiveStreamReader`):** İlk 256 KB parça geldiği anda oynatma başlar; kalan kısım arka planda **6 paralel Range** bağlantısıyla inip otomatik önbelleğe kaydedilir.
+- **Native YouTube InnerTube (`IOS` + `ANDROID_VR`):** `yt-dlp` alt süreci açmadan doğrudan InnerTube API üzerinden çift istemcili akış çözümleme ve `Official Audio` / `- Topic` önceliği.
+- **Akış URL Ön-Isıtma & İndirme Paylaşımı:** Playlist ve ana sayfadaki ilk şarkıların akış URL'leri önceden hazırlanır; aynı parça ikinci kez indirilmez.
+- **10 Bantlı Ekolayzır + Reverb + Normalizasyon + Hız Kontrolü:** `0.5x – 2.0x` arası hızlarda bozulmayan kaynak-örnek tabanlı zaman saati.
+
+### 🎤 Yapay Zeka Destekli Apple Music Tarzı Şarkı Sözleri
+- **10 Kaynaklı Söz Motoru + 2 Aşamalı Akıllı Arama:** Yerel `.lrc`, LRCLIB, Kugou, NetEase (satır LRC & kelime bazlı YRC), Musixmatch, YouTube Altyazı (`timedtext`), LyricsPlus (TTML kelime senkronu), Genius, ŞarkıSözüm ve Lyrics.ovh.
+- **Yerel AI Vokal Kilidi (`Earshot` + Mid-Side İzolasyon):** Stereo orta-kanal (`L + R`) vokal baskınlığı ve saf Rust sinir ağı (`earshot`) ile tüm şarkının vokal zarfı analiz edilir; sessizlik/ara müzik maskesi ve **`0.0s` koruması** ile söz gecikmesi şarkı başında kilitlenir.
+- **Sped-Up / Slowed / Reverb 2D Senkronu:** Hem gecikme (`offset`) hem gerçek tempo oranı (`tempo_scale`) birlikte algılanır; orijinal şarkının sözleri hızlandırılmış/yavaşlatılmış sürümlerde kusursuz akar.
+- **Tek Tıkla Eşitle (Tap-to-Sync) & Topluluk Hafızası:** Üstteki **Eşitle** moduyla veya herhangi bir satıra **sağ tıklayarak** sözü o anki saniyeye kilitleyebilirsin; seçtiğin kaynak ve gecikme kalıcı olarak hatırlanır.
+- **Romanizasyon (`RO`) & 8 Dilde Çeviri:** Japonca, Korece, Rusça, Arapça ve Yunanca gibi Latin dışı alfabeler için okunuş satırı + önbellekli çeviri (`TR`, `EN`, `DE`, `FR`, `ES`, `RU`, `JA`, `KO`).
+- **Odak / Sinema Modu & Arka Plan Nefesi:** Aktif satırdan uzaklaştıkça derinlik ve opaklık azalır; arka vokal (`bg:` / parantez) ve düet (`v2:`) hizalaması desteklenir.
+
+### 🏠 Akıllı Ana Sayfa, Arama & Kitaplık
+- **5 Kişiselleştirilmiş Günlük Mix:**
+  1. *En çok dinlediklerin*
+  2. *Sana benzer şarkılar* (YouTube Music ML Radyo)
+  3. *Bugün en çok dinlenenler* (**Tüm Sunify kullanıcılarının** ortak Supabase dinleme verilerinden)
+  4. *Favori sanatçıların*
+  5. *Yeni keşifler*
+- **Şarkı Bazlı Öneriler:** Mix, remix, sped-up/slowed kirliliği filtrelenmiş temiz öneriler ve içerik doğrulamalı playlist önerileri.
+- **Gelişmiş Arama (`Ctrl + K`):** *EN İYİ EŞLEŞEN SONUÇ* kartı, *Tümü · Şarkılar · Sanatçılar · Playlistler* filtreleri, YouTube/Deezer playlist arama ve **Kitaplığa Kaydet**.
+- **Spotify & YouTube Playlist İçe Aktarma + Çevrimdışı İndirme:** Parça bazlı gerçek albüm kapakları, animasyonlu toplu indirme/silme ve Spotify tarzı yeşil tik göstergesi.
+
+### 🖥️ Kusursuz Windows Masaüstü Deneyimi
+- **Yüzen Mini Oynatıcı:** Uygulamayı alta aldığında, `Alt+Tab` / `Win+D` yaptığında veya başka pencereye geçtiğinde otomatik açılan her zaman üstte kompakt oynatıcı (kapakla geri büyüt, sürükle-taşı, beğen, önceki/oynat/sonraki, ses `−/+`, kapat `×`).
+- **Sistem Tepsisi (Tray):** Kapat (`×`) tuşu uygulamayı tamamen kapatmak yerine sistem tepsisine küçültür (`Sunify'ı Göster`, `Oynat/Duraklat`, `Sonraki`, `Önceki`, `Çıkış`).
+- **Discord Rich Presence:** Albüm kapağı, süre çubuğu, **"Sunify'da dinliyor"** durumu, `🎵 Sunify'da Dinle` (`sunify://` derin bağlantı) ve `✨ Sunify'ı İndir` butonları.
+- **Supabase Bulut Senkronizasyonu:** Çalma listeleri, beğeniler, istatistikler ve kaydedilen playlistleri otomatik yenilenen oturumla buluta yedekleme ve geri çekme.
 
 ---
 
-## ⌨️ Klavye Kısayolları
+## ⌨️ Klavye Kısayolları & Kontroller
 
-| Kısayol | İşlev |
+| Kısayol / Etkileşim | İşlev |
 | :--- | :--- |
 | `Space` | Çal / Duraklat |
-| `Ctrl` + `Right` / `Left` | Sonraki / Önceki parça |
-| `Right` / `Left` | İleri / Geri sar (`±5 sn`) |
-| `Up` / `Down` | Ses seviyesini artır / azalt |
-| `M` | Sesi kapat / aç |
-| `/` | Hızlı Arama (Spotlight) |
-| `Q` | Çalma Sırası çekmecesini aç / kapat |
-| `F` | Tam ekran |
-| `C` | Şarkı sözleri ekranında Sinema / Odak Modu |
-| `Alt` + `Shift` + `O` | Masaüstü Mini Oynatıcıyı aç / kapat *(Sistem geneli)* |
+| `Ctrl` + `K` | Hızlı Arama (Spotlight) |
+| `Esc` | Açık pencere / menü / söz ekranını kapat |
+| **Söz satırına Sol Tık** | Şarkıyı o satırın saniyesine sar *(veya `Eşitle` modunda senkronla)* |
+| **Söz satırına Sağ Tık** | Şarkıyı anında bu satırla eşitle ve kilitle |
+| **Mini Oynatıcı Kapağına Tık** | Ana pencereyi geri getir |
 
 ---
 
-## 🚀 Proje Mimarisi
+## 🗂️ Proje Mimarisi
 
 ```text
 Sunify/
-├── Sunify/src/
-│   ├── main/               # Electron Ana Süreci, Mini Oynatıcı, Sistem Tepsisi & Preload
-│   ├── renderer/           # Arayüz (HTML5, Vanilla JS, Glass/Modern CSS)
-│   ├── services/
-│   │   ├── audio/          # yt-dlp ses akışı, akıllı önbellek, şarkı sözü motoru & metadata temizleyici
-│   │   ├── auth/           # Yerel profil, şifreli oturum ve Supabase bulut eşitleme
-│   │   ├── rpc/            # Discord Rich Presence servisi
-│   │   └── updates/        # Sürüm güncelleme denetleyici
-│   ├── utils/              # Yardımcı araçlar
-│   ├── config.js           # Yapılandırma ve port ayarları
-│   └── server.js           # Yerel Express API ve öneri/önbellek sunucusu
-├── Sunify/docs/screenshots/       # README ekran görüntüleri
-├── scripts/                # Windows paketleme ve runtime hazırlık betikleri
-└── tests/                  # Birim ve entegrasyon testleri
+├── Sunify-Iced/                    # Sunify 3.0 (Saf Rust + Iced 0.14 + wgpu)
+│   ├── assets/
+│   │   └── sunify.ico              # Uygulama, görev çubuğu, tepsi ve setup ikonu
+│   ├── installer/
+│   │   └── sunify.iss              # Inno Setup 6 Windows kurulum betiği
+│   ├── src/
+│   │   ├── main.rs                 # Çoklu pencere daemon, durum yönetimi, sayfa geçişleri
+│   │   ├── audio.rs                # Rodio motoru, 10-bant EQ, Earshot AI VAD, ProgressiveStreamReader
+│   │   ├── backend.rs              # InnerTube, çoklu söz sağlayıcıları, Supabase RPC, disk önbellekleri
+│   │   ├── models.rs               # Veri modelleri, LRC / YRC / TTML ayrıştırıcı
+│   │   ├── tray.rs                 # Windows Sistem Tepsisi (tray-icon)
+│   │   ├── discord_rpc.rs          # Discord IPC & sunify:// derin bağlantı dinleyicisi
+│   │   ├── colors.rs & theme.rs    # Dinamik kapak paleti & Liquid Glass tema
+│   │   ├── components/             # ambient_bg, cover, mini_player, player_bar, sidebar, volume_popover
+│   │   └── views/                  # home, library, playlist, artist, lyrics, search_modal
+│   ├── build.rs                    # Windows kaynak/ikon gömme (windres)
+│   └── Cargo.toml
+└── Sunify/                         # Eski Electron v2 arşivi
 ```
 
 ---
 
-## 🛠️ Kurulum & Geliştirme
+## 🛠️ Kurulum & Kaynaktan Derleme
 
-### Gereksinimler
-- **Node.js 20+**
-- **Python 3.10+** *(isteğe bağlı, yerel `yt-dlp` geliştirme ortamı için)*
+### Hazır Kurulum (Önerilen)
+1. [Releases](https://github.com/Kadir-72I/Sunify/releases/latest) sayfasından **`Sunify-Setup-3.0.0.exe`** kurulum dosyasını (veya taşınabilir **`Sunify.exe`** dosyasını) indirin.
+2. Yönetici izni gerektirmeden tek tıkla kurup çalıştırın.
 
-### Başlatma
+### Kaynaktan Derleme (Windows)
 
-```bash
-# 1. Bağımlılıkları yükleyin
-npm install
+**Gereksinimler:**
+- **Rust** (`rustup`, Edition 2024 uyumlu)
+- **MinGW-w64 / WinLibs (`gcc` & `windres`)**
+- **Inno Setup 6** *(isteğe bağlı, yalnızca kurulum paketi üretmek için)*
 
-# 2. (İsteğe bağlı) Python yt-dlp ses motorunu kurun
-npm run setup:python
-
-# 3. Uygulamayı başlatın
-npm start
-```
-
-### Test, Kalite & Kurulum Paketi
-
-```bash
-# ESLint kod kontrolü
-npm run lint
+```powershell
+cd Sunify-Iced
 
 # Birim testlerini çalıştır
-npm test
+cargo test
 
-# Windows NSIS kurulum (.exe) paketi oluştur
-npm run build:win
+# Tam optimize edilmiş Release .exe oluştur (target/release/sunify.exe)
+cargo build --release
+
+# Windows Setup kurulum paketini oluştur (dist/Sunify-Setup-3.0.0.exe)
+iscc installer\sunify.iss
 ```
 
 ---
 
 <div align="center">
-  <sub>MIT Lisansı ile geliştirilmiştir · <a href="https://github.com/Kadir-72I/Sunify/releases/latest">Son Sürümü İndir</a></sub>
+  <sub>MIT Lisansı ile geliştirilmiştir · <a href="https://github.com/Kadir-72I/Sunify/releases/latest">Sunify 3.0 İndir</a></sub>
 </div>
-
